@@ -551,8 +551,20 @@ static void R_CheckPortableExtensions( void ) {
 	}
 
 	// check for minimum set
-	if ( !glConfig.multitextureAvailable || !glConfig.textureEnvCombineAvailable || !glConfig.cubeMapAvailable
-		|| !glConfig.envDot3Available ) {
+#ifdef D3_RTGL
+	// RTGL1 (Vulkan path tracing) only needs this GL context for the SDL
+	// window / HWND; it never runs the legacy ARB fixed-function render path
+	// (R_IssueRenderCommands early-returns when RTGL is active). RenderDoc's
+	// GL hook strips GL_ARB_texture_env_combine/dot3 from GL_EXTENSIONS, so
+	// this minimum-set check would otherwise abort startup before RTGL_Init().
+	// Exempt it when the RTGL backend was requested.
+	const bool rtglMinimumSetExempt = RTGL_IsRequested();
+#else
+	const bool rtglMinimumSetExempt = false;
+#endif
+	if ( !rtglMinimumSetExempt &&
+		( !glConfig.multitextureAvailable || !glConfig.textureEnvCombineAvailable || !glConfig.cubeMapAvailable
+			|| !glConfig.envDot3Available ) ) {
 			common->Error( "%s", common->GetLanguageDict()->GetString( "#str_06780" ) );
 	}
 

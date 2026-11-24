@@ -8,6 +8,7 @@
 
 extern idCVar r_rtgl_enable;        // 0 = stock OpenGL/ARB2, 1 = RTGL1
 extern idCVar r_rtgl_overridePath;  // runtime folder (RTGL1.dll, shaders, RTGL1.json)
+extern idCVar r_rtgl_dxgi;          // 1 = DXGI/D3D12 swapchain present (default); 0 = native Vulkan present (for RenderDoc capture)
 
 // P2.5 debug / visualization (non-ARCHIVE on purpose)
 extern idCVar rt_dbg_colorMode;     // 0 normal, 1 objectID hash, 2 static/dyn, 3 primIdx, 4 entity, 5 material hash
@@ -80,5 +81,16 @@ extern idCVar rt_sky_lightScale;        // live skyLightScale
 extern idCVar rt_bounce_enableSecond;   // enableSecondBounceForIndirect
 extern idCVar rt_bounce_maxShadows;     // maxBounceShadows (shadow rays)
 extern idCVar rt_gi_sensitivity;        // directDiffuseSensitivityToChange
+
+// P7 volumetric fog (non-ARCHIVE on purpose)
+extern idCVar rt_volume_enable;          // 0 = none, 1 = volumetric, 2 = simple depth-based fog
+extern idCVar rt_volume_scatter;         // scattering/density (=extinction proxy) for indoor default fog
+extern idCVar rt_volume_ambient;         // constant ambient in-scatter; fallback when no portal-visible light
+extern idCVar rt_volume_far;             // max volumetric distance in Doom units
+extern idCVar rt_volume_assymetry;       // HG/Schlick phase g [-1..1]
+extern idCVar rt_volume_lightMult;       // multiplier on the selected volumetric light
+extern idCVar rt_volume_emissive;        // 1 = inject static emissive surfaces into volumetric fog (ILLUMINATION_VOLUME)
+extern idCVar rt_volume_emissive_mult;   // intensity of the emissive-surface contribution to volumetric fog
+extern idCVar rt_volumetric_select;      // 1 = pick portal-visible light with largest screen area
 
 #endif // __D3_RTGL_CVARS_H__

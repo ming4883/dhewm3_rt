@@ -61,10 +61,15 @@
 
 static idList<uint64_t> s_lightIDs;   // per-frame duplicate detection
 static bool s_directionalUploaded = false; // RTGL1 accepts only ONE directional light per frame
+// P7: uniqueID of the single light tagged RG_LIGHT_ADDITIONAL_VOLUMETRIC
+// this frame. 0 = none (degrades to pure ambient fog). Computed by
+// RTGL_PickVolumetricLight() before the upload loop.
+static uint64_t s_volumetricWinner = 0;
 
 void RTGL_LightBeginFrame( void ) {
     s_lightIDs.Clear();
     s_directionalUploaded = false;
+    s_volumetricWinner = 0;
 }
 
 // Extract the light's color from its lightShader's first active stage,
@@ -561,6 +566,22 @@ static void RTGL_UploadOneLight( const viewLight_t *vLight, const idVec3 &camPos
     RgResult r = RG_RESULT_SUCCESS;
     float vizRadius = 0.0f;   // (A) the TRUE radius uploaded to RTGL1
 
+    // P7: tag the single portal-visible, largest-screen-area light as the
+    // volumetric scattering source. RgLightAdditionalEXT is found anywhere
+    // on the RgLightInfo pNext chain (pnext::find scans by sType), so it can
+    // coexist with RgLightBoundsAndCookieEXT. Only ONE light per frame gets
+    // this flag; LightManager::TryGetVolumetricLight then returns exactly it.
+    RgLightAdditionalEXT volTag;
+    memset( &volTag, 0, sizeof( volTag ) );
+    volTag.sType = RG_STRUCTURE_TYPE_LIGHT_ADDITIONAL_EXT;
+    volTag.pNext = NULL;
+    volTag.flags = RG_LIGHT_ADDITIONAL_VOLUMETRIC;
+    volTag.lightstyle = -1;
+    const bool isVolumetricWinner =
+        rt_volumetric_select.GetBool() && ( uid == s_volumetricWinner );
+    // Append volTag to the tail of the per-light pNext chain, after the
+    // bounds/cookie node when present. Done per-branch below.
+
     if ( p.parallel ) {
         // Default ON: a bounded, frustum-culled Doom 3 parallel light must NOT
         // become the unbounded RTGL1 global sun (see header block: whole-scene
@@ -605,6 +626,7 @@ static void RTGL_UploadOneLight( const viewLight_t *vLight, const idVec3 &camPos
         d.intensity = dirIntensity;   // FIX(P4): dedicated lux knob, not the 200 lumen sphere/spot scalar
         d.direction = RTGL_V3( dir.x, dir.y, dir.z );
         d.angularDiameterDegrees = 0.5f;
+        d.pNext = isVolumetricWinner ? &volTag : NULL;
         base.pNext = &d;
         r = rg.rgUploadLight( &base );
         if ( r == RG_RESULT_SUCCESS ) { g_rtglStats.directionalLights++; }
@@ -651,6 +673,10 @@ static void RTGL_UploadOneLight( const viewLight_t *vLight, const idVec3 &camPos
         s.radius = spotRadius;
         s.angleOuter = outer;
         s.angleInner = outer * 0.6f; // soft penumbra
+        if ( isVolumetricWinner ) {
+            if ( hasBC ) { bcExt.pNext = &volTag; }
+            else         { s.pNext = &volTag; }
+        }
         base.pNext = &s;
         r = rg.rgUploadLight( &base );
         if ( r == RG_RESULT_SUCCESS ) { g_rtglStats.spotLights++; }
@@ -672,6 +698,10 @@ static void RTGL_UploadOneLight( const viewLight_t *vLight, const idVec3 &camPos
         sph.intensity = intensity;
         sph.position = RTGL_V3( pos.x, pos.y, pos.z );
         sph.radius = radius;
+        if ( isVolumetricWinner ) {
+            if ( hasBC ) { bcExt.pNext = &volTag; }
+            else         { sph.pNext = &volTag; }
+        }
         base.pNext = &sph;
         r = rg.rgUploadLight( &base );
         if ( r == RG_RESULT_SUCCESS ) { g_rtglStats.sphereLights++; }
@@ -733,12 +763,72 @@ static void RTGL_UploadSun( void ) {
 // Main P4 entry: iterate all RC_DRAW_VIEW views, upload each viewLights chain.
 // Different views (main / subview) can reference the same lightDef; the
 // per-frame duplicate set prevents double-upload.
+// P7: choose ONE light as the volumetric scattering source.
+// Hard gate: the viewLight must have been seen through portals this frame
+// (scissorRect non-empty). Priority: largest on-screen area
+// (x2-x1+1)*(y2-y1+1). Ties broken by smaller uid for frame-to-frame
+// stability. If no light passes the gate, s_volumetricWinner stays 0
+// and the fog degrades to pure ambient (rt_volume_ambient).
+// This mirrors the light upload loop below (same RC_DRAW_VIEW views,
+// same subview filter) so the winner is guaranteed to be uploaded.
+static void RTGL_PickVolumetricLight( const void *cmdHead ) {
+    s_volumetricWinner = 0;
+    if ( !rt_volumetric_select.GetBool() ) { return; }
+    const emptyCommand_t *cmd = (const emptyCommand_t *)cmdHead;
+    if ( !cmd ) { return; }
+    long bestArea = -1;
+    uint64_t bestUid = 0;
+    for ( const emptyCommand_t *c = cmd; c; c = (const emptyCommand_t *)c->next ) {
+        if ( c->commandId != RC_DRAW_VIEW ) { continue; }
+        const drawSurfsCommand_t *dv = (const drawSurfsCommand_t *)c;
+        const viewDef_t *v = dv->viewDef;
+        if ( !v ) { continue; }
+        if ( rt_dbg_skipSubViews.GetBool() &&
+             ( v->isSubview || v->isMirror || v->isXraySubview ) ) {
+            continue;
+        }
+        for ( const viewLight_t *vl = v->viewLights; vl; vl = vl->next ) {
+            if ( !vl->lightDef ) { continue; }
+            // Portal visibility hard gate. scissorRect is empty when the
+            // light was never seen through any portal chain this frame.
+            if ( vl->scissorRect.IsEmpty() ) { continue; }
+
+            // Mirror RTGL_UploadOneLight's skip rules so the chosen winner is
+            // guaranteed to actually be uploaded (otherwise it would never be
+            // tagged and the frame would silently degrade to ambient fog).
+            const idRenderLightLocal *ldef = vl->lightDef;
+            const renderLight_t &p = ldef->parms;
+            const idMaterial *mat = vl->lightShader;
+            if ( mat && mat->IsFogLight() && rt_light_skipFog.GetBool() ) { continue; }
+            if ( mat && mat->IsBlendLight() && rt_light_skipBlend.GetBool() ) { continue; }
+            if ( mat && rt_light_skipSkyLights.GetBool() &&
+                 idStr::FindText( mat->GetName(), "sky", false ) >= 0 ) { continue; }
+            if ( p.noShadows && rt_light_skipNoShadows.GetBool() ) { continue; }
+            if ( rt_light_skipNoInteractions.GetBool() &&
+                 !vl->localInteractions && !vl->globalInteractions &&
+                 !vl->translucentInteractions ) { continue; }
+            long w = (long)vl->scissorRect.x2 - (long)vl->scissorRect.x1 + 1;
+            long h = (long)vl->scissorRect.y2 - (long)vl->scissorRect.y1 + 1;
+            if ( w < 1 || h < 1 ) { continue; }
+            long area = w * h;
+            uint64_t uid = 1ULL + (uint64_t)(uint32_t)( ldef->index * 2 + 1 );
+            if ( area > bestArea || ( area == bestArea && uid < bestUid ) ) {
+                bestArea = area;
+                bestUid = uid;
+            }
+        }
+    }
+    s_volumetricWinner = bestUid;
+}
+
 void RTGL_SubmitLights( const void *cmdHead ) {
     if ( !RTGL_FrameActive() || !rg.rgUploadLight ) { return; }
     if ( !rt_light_enable.GetBool() && !rt_sun_enable.GetBool() ) { return; }
 
     const emptyCommand_t *cmd = (const emptyCommand_t *)cmdHead;
     if ( !cmd ) { return; }
+
+    RTGL_PickVolumetricLight( cmdHead );
 
     int dumpInterval = rt_dbg_dumpLights.GetInteger();
     s_dumpLightsThisFrame = ( dumpInterval > 0 ) && ( ( g_rtglFrameIndex % dumpInterval ) == 0 );

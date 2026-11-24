@@ -13,7 +13,7 @@ REM          expected PASS signal. Geometry / camera / lights are P2-P4.
 REM  NOTE  : set D3RTGL_DRYRUN=1 to validate paths WITHOUT starting the game.
 REM  NOTE  : override the RTGL build dir with D3RTGL_BIN, or the runtime
 REM          folder with D3RTGL_DIR, instead of editing this file.
-REM  NOTE  : DXGI present is the DEFAULT. On launch an "rt" junction is
+REM  NOTE  : DXGI present is the DEFAULT (r_rtgl_dxgi 1). On launch an "rt" junction is
 REM          created beside dhewm3.exe so D3D12Core.dll can be found.
 REM ============================================================
 setlocal
@@ -99,8 +99,9 @@ echo [NOTE] P1 expected result = stable BLACK screen + no Vulkan errors.
   echo             set rt_dbg_dumpLights 0     (stop the list)
   echo             set rt_dbg_dumpLights 1     (every frame)
   echo           RTGL1 log spam is throttled by rt_dbg_printRepeat (default 300).
-  echo [PRESENT] DXGI is the default (preferDxgiPresent=1); RTGL1 falls back
-  echo           to native Vulkan automatically if D3D12/DXGI is unavailable.
+  echo [PRESENT] DXGI is the default (r_rtgl_dxgi 1); set r_rtgl_dxgi 0 for
+  echo           native Vulkan present when capturing with RenderDoc.
+  echo           RTGL1 also falls back to native Vulkan if DXGI is unavailable.
 echo.
 
 set "CFG_SRC=%~dp0rtgl-debug.cfg"

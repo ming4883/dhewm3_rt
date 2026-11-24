@@ -541,6 +541,18 @@ void idRenderSystemLocal::SetBackEndRenderer() {
 		return;
 	}
 
+#ifdef D3_RTGL
+	// When RTGL1 is requested the stock GL back end is never executed
+	// (R_IssueRenderCommands early-returns). Under RenderDoc the legacy ARB
+	// extensions are hidden, so R_ARB2_Init() leaves allowARB2Path false and
+	// neither "arb2" nor "best" can select a backend, which would hit the
+	// "bad back end" fatal below before startup reaches RTGL_Init(). Force a
+	// nominal ARB2 selection; it is inert because the GL path is not run.
+	if ( RTGL_IsRequested() && !glConfig.allowARB2Path ) {
+		glConfig.allowARB2Path = true;
+	}
+#endif
+
 	bool oldVPstate = backEndRendererHasVertexPrograms;
 
 	backEndRenderer = BE_BAD;
