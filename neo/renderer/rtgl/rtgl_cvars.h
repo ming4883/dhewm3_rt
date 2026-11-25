@@ -94,5 +94,9 @@ extern idCVar rt_volume_lightMult;       // multiplier on the selected volumetri
 extern idCVar rt_volume_emissive;        // 1 = inject static emissive surfaces into volumetric fog (ILLUMINATION_VOLUME)
 extern idCVar rt_volume_emissive_mult;   // intensity of the emissive-surface contribution to volumetric fog
 extern idCVar rt_volumetric_select;      // 1 = pick portal-visible light with largest screen area
+// P0 scaffolding: master switch for the all-light volumetric fog upgrade.
+// Not wired into RgDrawFrameVolumetricParams yet (no visual effect in P0).
+extern idCVar rt_volume_allLights;       // 1 = inject all lights into volumetric fog (P1 compute pass)
+extern idCVar rt_volume_allLights_mult;  // intensity of the all-light injection (independent of other mults)
 
 #endif // __D3_RTGL_CVARS_H__

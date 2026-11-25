@@ -224,6 +224,12 @@ idCVar rt_volume_emissive(     "rt_volume_emissive",     "1",    CVAR_RENDERER |
                                "1 = inject all static emissive surfaces into the volumetric fog (uses RTGL1 ILLUMINATION_VOLUME)" );
 idCVar rt_volume_emissive_mult("rt_volume_emissive_mult", "10",  CVAR_RENDERER | CVAR_FLOAT,
                                "intensity of the emissive-surface contribution to volumetric fog (independent of rt_volume_lightMult)" );
+// P0 scaffolding: declared + compiled, not consumed yet. Future phases will
+// map this into RgDrawFrameVolumetricParams to gate all-light injection.
+idCVar rt_volume_allLights(    "rt_volume_allLights",    "0",   CVAR_RENDERER | CVAR_BOOL,
+                               "1 = inject all lights into volumetric fog (P1 compute pass; 0 keeps legacy single-light path)" );
+idCVar rt_volume_allLights_mult("rt_volume_allLights_mult", "1.0", CVAR_RENDERER | CVAR_FLOAT,
+                               "intensity of the all-light injection into volumetric fog (independent of rt_volume_lightMult / rt_volume_emissive_mult)" );
 
 // ---------------------------------------------------------------------------
 // shared state
@@ -605,6 +611,10 @@ void RTGL_EndFrame( void ) {
     volum.fallbackSourceDirection = RTGL_V3( 0.0f, -1.0f, 0.0f );
     volum.lightMultiplier = rt_volume_lightMult.GetFloat();
     volum.emissiveMult = rt_volume_emissive_mult.GetFloat();
+    // P1: gate (bool) x intensity (float) -> combined allLightsMult (0=off).
+    volum.allLightsMult = rt_volume_allLights.GetBool()
+                              ? idMath::ClampFloat( 0.0f, 1000.0f, rt_volume_allLights_mult.GetFloat() )
+                              : 0.0f;
     volum.allowTintUnderwater = false;
     volum.underwaterColor = RTGL_V3( 0.0f, 0.0f, 0.0f );
     // Re-point texParams to volum (illum -> texParams -> volum -> tnmp).
