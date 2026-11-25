@@ -33,12 +33,13 @@
 
 #include <stdio.h>
 
-// Matches RsHeatHaze.vert / .frag (3x vec4 = 48 bytes).
+// Matches RsHeatHaze.vert / .frag (4x vec4 = 64 bytes).
 struct HeatHazePush
 {
     float rect[ 4 ];   // x, y, w, h
     float anim[ 4 ];   // time, ior, waveSpeed, waveStrength
     float quad[ 4 ];   // phase, strength, maskFeather, aspect
+    float misc[ 4 ];   // depthNdc, distortScale, depthBias, unused
 };
 
 namespace
@@ -182,23 +183,29 @@ static bool HZ_CreateSampler()
 
 static bool HZ_CreateDescriptors()
 {
-    VkDescriptorSetLayoutBinding binding = {};
-    binding.binding         = 0;
-    binding.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    binding.descriptorCount = 1;
-    binding.stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT;
+    // binding 0 = copied composited color (scratch), binding 1 = opaque-scene
+    // DEPTH_NDC (R32F) handed to us by RTGL1; both sampled in the frag shader.
+    VkDescriptorSetLayoutBinding bindings[ 2 ] = {};
+    bindings[ 0 ].binding         = 0;
+    bindings[ 0 ].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[ 0 ].descriptorCount = 1;
+    bindings[ 0 ].stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bindings[ 1 ].binding         = 1;
+    bindings[ 1 ].descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[ 1 ].descriptorCount = 1;
+    bindings[ 1 ].stageFlags      = VK_SHADER_STAGE_FRAGMENT_BIT;
 
     VkDescriptorSetLayoutCreateInfo linfo = {};
     linfo.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    linfo.bindingCount = 1;
-    linfo.pBindings    = &binding;
+    linfo.bindingCount = 2;
+    linfo.pBindings    = bindings;
     if ( vkCreateDescriptorSetLayout( g_device, &linfo, NULL, &g_descSetLayout ) != VK_SUCCESS ) {
         return false;
     }
 
     VkDescriptorPoolSize poolSize = {};
     poolSize.type            = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSize.descriptorCount = 1;
+    poolSize.descriptorCount = 2;
     VkDescriptorPoolCreateInfo pinfo = {};
     pinfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pinfo.maxSets       = 1;
@@ -530,7 +537,7 @@ void RGAPI_CALL RTGL_HeatHaze_CustomPass(
     uint32_t colorFormat,
     void*    pUserData )
 {
-    (void)frameIndex; (void)pDepthTargetView; (void)pCurrentRenderView; (void)pUserData;
+    (void)frameIndex; (void)pCurrentRenderView; (void)pUserData;
 
     const RgCustomPassHeatHazeFrame* payload = RTGL_GetHeatHazePayload();
     if ( payload == NULL ) { return; }
@@ -545,11 +552,17 @@ void RGAPI_CALL RTGL_HeatHaze_CustomPass(
     VkPhysicalDevice physDevice  = (VkPhysicalDevice)pPhysicalDevice;
     VkImage         colorImage   = (VkImage)pColorImage;
     VkImageView     colorView    = (VkImageView)pColorTargetView;
+    VkImageView     depthView    = (VkImageView)pDepthTargetView;  // opaque-scene DEPTH_NDC
     VkFormat        format       = (VkFormat)colorFormat;
     if ( cmd == VK_NULL_HANDLE || device == VK_NULL_HANDLE || colorView == VK_NULL_HANDLE ||
          colorImage == VK_NULL_HANDLE || targetWidth == 0 || targetHeight == 0 ) {
         return;
     }
+    // Occlusion needs a valid scene-depth view for descriptor binding 1.
+    // RTGL1 always passes FB_IMAGE_INDEX_DEPTH_NDC; if it is missing, skip the
+    // whole pass rather than binding an uninitialised descriptor (which is
+    // invalid even when the shader would not sample it).
+    if ( depthView == VK_NULL_HANDLE ) { return; }
 
     if ( !HZ_EnsureResources( device, physDevice, targetWidth, targetHeight, format ) ) {
         return;
@@ -586,6 +599,27 @@ void RGAPI_CALL RTGL_HeatHaze_CustomPass(
                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL );
+
+    // Bind the opaque-scene depth (DEPTH_NDC) as descriptor binding 1. RTGL1
+    // keeps its framebuffer images in GENERAL, so declare that layout here. The
+    // value is R32F window depth in [0,1] (near=0, sky=1), written by the ray
+    // tracer this frame; READ_ONLY_OPTIMAL is not used to avoid a layout swap
+    // that RTGL1 would not expect on the next frame.
+    {
+        VkDescriptorImageInfo dInfo = {};
+        dInfo.sampler     = g_sampler;
+        dInfo.imageView   = depthView;
+        dInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkWriteDescriptorSet dWrite = {};
+        dWrite.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        dWrite.dstSet          = g_descSet;
+        dWrite.dstBinding      = 1;
+        dWrite.dstArrayElement = 0;
+        dWrite.descriptorCount = 1;
+        dWrite.descriptorType  = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        dWrite.pImageInfo      = &dInfo;
+        vkUpdateDescriptorSets( device, 1, &dWrite, 0, NULL );
+    }
 
     // 4) Render pass over the color attachment (LOAD_OP_LOAD, GENERAL->GENERAL).
     VkFramebufferCreateInfo fbInfo = {};
@@ -634,6 +668,10 @@ void RGAPI_CALL RTGL_HeatHaze_CustomPass(
         pc.quad[ 1 ] = q.strength;
         pc.quad[ 2 ] = q.maskFeather;
         pc.quad[ 3 ] = float( targetWidth ) / float( targetHeight > 0 ? targetHeight : 1 );
+        pc.misc[ 0 ] = q.depthNdc;                      // >=0 enables occlusion
+        pc.misc[ 1 ] = rt_raster_distortScale.GetFloat(); // global amplitude scale (1/4 default)
+        pc.misc[ 2 ] = rt_raster_distortDepthBias.GetFloat(); // occlusion depth bias (cvar)
+        pc.misc[ 3 ] = 0.0f;
 
         vkCmdPushConstants( cmd, g_pipelineLayout,
                             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,

@@ -139,6 +139,10 @@ idCVar rt_refr_waveStrength(   "rt_refr_waveStrength",   "1.5", CVAR_RENDERER | 
                                "normal-map wave perturbation strength for heat haze and water" );
 idCVar rt_raster_distortion(  "rt_raster_distortion",   "1", CVAR_RENDERER | CVAR_ARCHIVE | CVAR_BOOL,
                                "enable deferred rasterization for heat haze and air distortion effects" );
+idCVar rt_raster_distortScale("rt_raster_distortScale", "0.25", CVAR_RENDERER | CVAR_FLOAT,
+                               "global amplitude scale for the custom-pass heat-haze distortion (0.25 = 1/4 of the original strength)" );
+idCVar rt_raster_distortDepthBias("rt_raster_distortDepthBias", "0.002", CVAR_RENDERER | CVAR_FLOAT,
+                               "occlusion depth bias for heat-haze quads vs the opaque scene (window depth [0,1]; raise if haze is wrongly clipped at occluder edges)" );
 idCVar rt_dbg_disableRaster(  "rt_dbg_disableRaster",   "0", CVAR_RENDERER | CVAR_BOOL,
                                "DIAG: force RgDrawFrameInfo.disableRasterization=1 (if grey board vanishes, it comes from RTGL1 rasterizer channel)" );
 idCVar rt_dbg_resetHistory(   "rt_dbg_resetHistory",    "0", CVAR_RENDERER | CVAR_BOOL,

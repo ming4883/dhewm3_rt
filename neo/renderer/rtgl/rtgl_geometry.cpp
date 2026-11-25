@@ -767,7 +767,7 @@ void RTGL_ReportStats( void ) {
 // Returns false if the vertex is behind the camera (w <= 0).
 static bool RTGL_ProjectVertexToScreen( const idVec3 &v,
                                         const float mv[16], const float proj[16],
-                                        float &outX, float &outY ) {
+                                        float &outX, float &outY, float &outZ ) {
     // eye = modelViewMatrix * (v, 1)   (column-major OpenGL layout)
     float ex = mv[0]*v.x + mv[4]*v.y + mv[8]*v.z  + mv[12];
     float ey = mv[1]*v.x + mv[5]*v.y + mv[9]*v.z  + mv[13];
@@ -776,10 +776,18 @@ static bool RTGL_ProjectVertexToScreen( const idVec3 &v,
     // clip = projectionMatrix * eye
     float cx = proj[0]*ex + proj[4]*ey + proj[8]*ez  + proj[12]*ew;
     float cy = proj[1]*ex + proj[5]*ey + proj[9]*ez  + proj[13]*ew;
+    float cz = proj[2]*ex + proj[6]*ey + proj[10]*ez + proj[14]*ew;
     float cw = proj[3]*ex + proj[7]*ey + proj[11]*ez + proj[15]*ew;
     if ( cw <= 0.0001f ) { return false; }
     float ndcX = cx / cw;   // [-1,1]
     float ndcY = cy / cw;   // [-1,1], +Y up
+    // Doom3 uses a GL [-1,1] NDC z; convert to window depth [0,1] (near=0,
+    // far=1) so it is comparable to RTGL1's framebufDepthNdc (Vulkan [0,1]).
+    // The two projections differ slightly in their near/far mapping, but both
+    // are monotonic in eye distance; the compare in RsHeatHaze.frag uses a
+    // small bias to absorb the difference at the occlusion boundary.
+    float ndcZ = cz / cw;   // [-1,1]
+    outZ = ndcZ * 0.5f + 0.5f;  // [0,1] window depth
     outX = ( ndcX + 1.0f ) * 0.5f;        // [0,1] left->right
     outY = 1.0f - ( ndcY + 1.0f ) * 0.5f; // [0,1] top->bottom
     return true;
@@ -811,12 +819,14 @@ static void RTGL_BuildHeatHazePayload( const viewDef_t *camView ) {
         const float *mv = ds.space->modelViewMatrix;
 
         float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+        float minZ = 1e9f;  // nearest (smallest window depth) of the quad's verts
         int visible = 0;
         for ( int k = 0; k < ds.geo->numVerts; k++ ) {
-            float sx, sy;
-            if ( !RTGL_ProjectVertexToScreen( ds.geo->verts[k].xyz, mv, proj, sx, sy ) ) { continue; }
+            float sx, sy, sz;
+            if ( !RTGL_ProjectVertexToScreen( ds.geo->verts[k].xyz, mv, proj, sx, sy, sz ) ) { continue; }
             if ( sx < minX ) minX = sx;  if ( sx > maxX ) maxX = sx;
             if ( sy < minY ) minY = sy;  if ( sy > maxY ) maxY = sy;
+            if ( sz < minZ ) minZ = sz;
             visible++;
         }
         if ( visible == 0 ) { continue; }
@@ -831,7 +841,11 @@ static void RTGL_BuildHeatHazePayload( const viewDef_t *camView ) {
         q.strength = ds.deformMag;
         if ( q.strength <= 0.0f || q.strength > 8.0f ) { q.strength = 1.0f; }
         q.maskFeather = 0.12f;
-        q.reserved = 0.0f;
+        // Representative depth of the haze quad in window [0,1]. The nearest
+        // vertex is used so a quad that straddles an occluder is (conservatively)
+        // not drawn in front of it. Compared against the scene DEPTH_NDC in the
+        // fragment shader to clip away occluded distortion.
+        q.depthNdc = ( minZ < 1e8f ) ? minZ : 0.0f;
     }
 }
 

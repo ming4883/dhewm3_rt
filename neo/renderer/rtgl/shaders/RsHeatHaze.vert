@@ -12,6 +12,7 @@ struct HeatHaze_PushConst
     vec4  rect;        // x, y, w, h in normalized [0,1] screen coords
     vec4  anim;        // time, ior, waveSpeed, waveStrength
     vec4  quad;        // phase, strength, maskFeather, aspect
+    vec4  misc;        // depthNdc, distortScale, depthBias, unused
 };
 
 layout(push_constant) uniform HeatHaze_PushConst_Block

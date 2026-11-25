@@ -18,7 +18,7 @@
 // magic/version guard the packer <-> drawer contract.
 // ---------------------------------------------------------------------------
 #define RG_CUSTOM_PASS_HEATHAZE_MAGIC      0x48485A31u /* "HHZ1" */
-#define RG_CUSTOM_PASS_HEATHAZE_VERSION    1u
+#define RG_CUSTOM_PASS_HEATHAZE_VERSION    2u
 #define RG_CUSTOM_PASS_HEATHAZE_MAX_QUADS 64
 
 typedef struct RgCustomPassHeatHazeQuad
@@ -34,7 +34,9 @@ typedef struct RgCustomPassHeatHazeQuad
     float strength;
     /* Edge feather width in normalized units (mask). */
     float maskFeather;
-    float reserved;
+    /* Representative window depth [0,1] of this quad (nearest vertex), used
+       for occlusion against the opaque scene's DEPTH_NDC in the frag shader. */
+    float depthNdc;
 } RgCustomPassHeatHazeQuad;
 
 typedef struct RgCustomPassHeatHazeFrame

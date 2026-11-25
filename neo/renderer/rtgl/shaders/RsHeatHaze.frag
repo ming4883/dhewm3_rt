@@ -12,6 +12,7 @@ struct HeatHaze_PushConst
     vec4  rect;        // x, y, w, h in normalized [0,1] screen coords
     vec4  anim;        // time, ior, waveSpeed, waveStrength
     vec4  quad;        // phase, strength, maskFeather, aspect
+    vec4  misc;        // depthNdc, distortScale, depthBias, unused
 };
 
 layout(push_constant) uniform HeatHaze_PushConst_Block
@@ -23,6 +24,10 @@ layout(location = 0) in vec2 vUV;
 layout(location = 0) out vec4 outColor;
 
 layout(set = 0, binding = 0) uniform sampler2D uCurrentRender;
+// Opaque-scene DEPTH_NDC (R32F window depth [0,1], near=0, sky=1) supplied
+// by RTGL1's custom-pass callback. Used to clip haze quads hidden behind
+// closer opaque geometry. Sampled in GENERAL layout (see rtgl_heathaze.cpp).
+layout(set = 0, binding = 1) uniform sampler2D uSceneDepth;
 
 void main()
 {
@@ -39,16 +44,33 @@ void main()
     vec2  perturb = ( vec2( w1, w2 ) - 0.5 ) * 2.0;
 
     // Base refraction displacement scaled by (ior - 1); hot-air wobble is
-    // subtle (ior ~ 1.06), glass-like distortion larger.
+    // subtle (ior ~ 1.06), glass-like distortion larger. pc.misc.y is a global
+    // amplitude scale (rt_raster_distortScale, default 0.25) that shrinks the
+    // whole displacement to 1/4 of the original strength, preserving the
+    // original (0.5 + 0.5*strength) non-linear behaviour unchanged.
     float refr = max( pc.anim.y - 1.0, 0.0 );
-    vec2 disp = perturb * ( 0.004 + refr * 0.02 ) * ( 0.5 + 0.5 * strength );
+    vec2  disp = perturb * ( 0.004 + refr * 0.02 ) * ( 0.5 + 0.5 * strength ) * pc.misc.y;
 
-    // Sample the undisturbed frame at the perturbed screen UV.
-    // rect is top-left origin (y down), which matches Vulkan's texture
-    // coordinate convention (t=0 = first framebuffer row = top), so the
-    // copied scratch image needs no vertical flip here.
-    vec2 screenUV = pc.rect.xy + q * pc.rect.zw + disp;
+    // Undisturbed screen UV (before the wave displacement). Occlusion must use
+    // this, not the displaced UV, otherwise hidden quads could leak distortion.
+    vec2 baseUV = pc.rect.xy + q * pc.rect.zw;
+    vec2 screenUV = baseUV + disp;
     vec3 refracted = texture( uCurrentRender, clamp( screenUV, 0.0, 1.0 ) ).rgb;
+
+    // Occlusion against the opaque scene: if the scene surface at this pixel is
+    // closer than the haze quad, suppress the distortion. DEPTH_NDC is [0,1]
+    // window depth (smaller = nearer). A small positive bias absorbs the
+    // difference between Doom3's GL projection (CPU quad depth) and RTGL1's
+    // Vulkan projection (scene depth). pc.misc.x < 0 disables occlusion (e.g.
+    // when no depth view was supplied).
+    if ( pc.misc.x >= 0.0 ) {
+        float sceneDepth = texture( uSceneDepth, clamp( baseUV, 0.0, 1.0 ) ).r;
+        float bias = pc.misc.z;
+        if ( sceneDepth < pc.misc.x - bias ) {
+            outColor = vec4( refracted, 0.0 );  // alpha 0 -> blend keeps dst
+            return;
+        }
+    }
 
     // Edge feather mask so the quad blends smoothly into the world. Bright
     // interior = active distortion, dark corners/edges = no distortion.
