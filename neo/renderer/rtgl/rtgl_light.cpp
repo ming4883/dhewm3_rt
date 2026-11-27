@@ -1,6 +1,7 @@
 #include "sys/platform.h"
 #include "framework/Common.h"
 #include "idlib/Str.h"
+#include "framework/Session.h"
 #include <math.h>
 
 #ifdef D3_RTGL
@@ -65,6 +66,34 @@ static bool s_directionalUploaded = false; // RTGL1 accepts only ONE directional
 // this frame. 0 = none (degrades to pure ambient fog). Computed by
 // RTGL_PickVolumetricLight() before the upload loop.
 static uint64_t s_volumetricWinner = 0;
+
+// ===========================================================================
+// P8: view-independent light-set cache.
+//
+// RTGL1 rebuilds lightSources[] every frame from the RgLightInfo chain the app
+// uploads via rgUploadLight; the volumetric injection compute shader reads that
+// SAME array. viewDef->viewLights is re-culled per view (frustum/portal), so a
+// camera turn changes the injected light set and the fog pops / vanishes. This
+// cache accumulates a UNION of every light ever seen (keyed by the stable
+// lightDef->index uid); when enabled the app uploads the whole union in a
+// stable order instead of just this frame's viewLights -> membership no longer
+// depends on the camera. All POD, so idList byte-copies are safe.
+// ===========================================================================
+struct CachedLight {
+    uint64_t                  uid;
+    int                       frameStamp;   // last g_rtglFrameIndex this light was seen
+    RgLightInfo               base;
+    int                       extType;      // 0 none, 1 directional, 2 spot, 3 spherical
+    RgLightDirectionalEXT     dir;
+    RgLightSpotEXT            spot;
+    RgLightSphericalEXT       sph;
+    int                       hasBC;
+    RgLightBoundsAndCookieEXT bc;
+    char                      cookieName[ 256 ];
+    char                      falloffName[ 256 ];
+};
+static idList<CachedLight>    s_stableLights;
+static idStr                  s_stableMapName;
 
 void RTGL_LightBeginFrame( void ) {
     s_lightIDs.Clear();
@@ -403,8 +432,186 @@ static void RTGL_EmitLightViz( const idVec3 &pos, float radius,
     rg.rgUploadMeshPrimitive( &mesh, &prim );
 }
 
+static idVec3 RTGL_F3( const RgFloat3D &f ) {
+    return idVec3( f.data[0], f.data[1], f.data[2] );
+}
+
+// Detect a map change so the accumulated union never carries lights across levels.
+static void RTGL_StableMapCheck( void ) {
+    const char *cur = ( session != NULL ) ? session->GetCurrentMapName() : "";
+    if ( cur == NULL ) { cur = ""; }
+    if ( s_stableMapName.Cmp( cur ) != 0 ) {
+        s_stableLights.Clear();
+        s_stableMapName = cur;
+    }
+}
+
+// Deep-capture a fully constructed RgLightInfo pNext chain into the cache.
+// pNext and the per-frame VOLUMETRIC tag are intentionally NOT stored; texture
+// name pointers are copied into fixed buffers so replay is self-contained.
+static void RTGL_CacheCapture( uint64_t uid, const RgLightInfo *base ) {
+    CachedLight *c = NULL;
+    for ( int i = 0; i < s_stableLights.Num(); i++ ) {
+        if ( s_stableLights[i].uid == uid ) { c = &s_stableLights[i]; break; }
+    }
+    if ( !c ) {
+        CachedLight fresh;
+        memset( &fresh, 0, sizeof( fresh ) );
+        s_stableLights.Append( fresh );
+        c = &s_stableLights[ s_stableLights.Num() - 1 ];
+        c->uid = uid;
+    }
+    memset( &c->base, 0, sizeof( c->base ) );
+    c->base.sType = base->sType;
+    c->base.uniqueID = base->uniqueID;
+    c->base.isExportable = base->isExportable;
+    c->extType = 0;
+    c->hasBC = 0;
+    c->cookieName[0] = '\0';
+    c->falloffName[0] = '\0';
+    memset( &c->dir, 0, sizeof( c->dir ) );
+    memset( &c->spot, 0, sizeof( c->spot ) );
+    memset( &c->sph, 0, sizeof( c->sph ) );
+    memset( &c->bc, 0, sizeof( c->bc ) );
+    c->frameStamp = g_rtglFrameIndex;
+
+    void *node = base->pNext;
+    while ( node ) {
+        const RgStructureType st = ((const RgLightInfo *)node)->sType;
+        if ( st == RG_STRUCTURE_TYPE_LIGHT_DIRECTIONAL_EXT ) {
+            const RgLightDirectionalEXT *d = (const RgLightDirectionalEXT *)node;
+            c->dir = *d; void *nx = d->pNext; c->dir.pNext = NULL;
+            c->extType = 1; node = nx;
+        } else if ( st == RG_STRUCTURE_TYPE_LIGHT_SPOT_EXT ) {
+            const RgLightSpotEXT *s = (const RgLightSpotEXT *)node;
+            c->spot = *s; void *nx = s->pNext; c->spot.pNext = NULL;
+            c->extType = 2; node = nx;
+        } else if ( st == RG_STRUCTURE_TYPE_LIGHT_SPHERICAL_EXT ) {
+            const RgLightSphericalEXT *s = (const RgLightSphericalEXT *)node;
+            c->sph = *s; void *nx = s->pNext; c->sph.pNext = NULL;
+            c->extType = 3; node = nx;
+        } else if ( st == RG_STRUCTURE_TYPE_LIGHT_BOUNDS_AND_COOKIE_EXT ) {
+            const RgLightBoundsAndCookieEXT *b = (const RgLightBoundsAndCookieEXT *)node;
+            c->bc = *b; void *nx = b->pNext;
+            c->hasBC = 1; c->bc.pNext = NULL;
+            c->bc.pCookieTextureName = NULL; c->bc.pFalloffTextureName = NULL;
+            if ( b->pCookieTextureName ) {
+                idStr::snPrintf( c->cookieName, sizeof( c->cookieName ), "%s", b->pCookieTextureName );
+            }
+            if ( b->pFalloffTextureName ) {
+                idStr::snPrintf( c->falloffName, sizeof( c->falloffName ), "%s", b->pFalloffTextureName );
+            }
+            node = nx;
+        } else if ( st == RG_STRUCTURE_TYPE_LIGHT_ADDITIONAL_EXT ) {
+            const RgLightAdditionalEXT *a = (const RgLightAdditionalEXT *)node;
+            node = a->pNext; // VOLUMETRIC tag is re-applied per frame on replay
+        } else {
+            break;
+        }
+    }
+}
+
+// Upload the stable, view-independent union in a pure uid-stable order. Both
+// membership AND the first-N prefix that the injection shader evaluates are
+// therefore constant across camera turns (the whole point of the decoupling).
+static void RTGL_UploadCachedLights( void ) {
+    CachedLight *a = s_stableLights.Ptr();
+    const int n = s_stableLights.Num();
+    for ( int i = 1; i < n; i++ ) {           // insertion sort by uid
+        CachedLight key = a[i];
+        int j = i - 1;
+        while ( j >= 0 && a[j].uid > key.uid ) { a[j+1] = a[j]; j--; }
+        a[j+1] = key;
+    }
+
+    bool dirSent = false;
+    for ( int i = 0; i < n; i++ ) {
+        const CachedLight &c = a[i];
+        if ( c.extType == 0 ) { continue; }
+        if ( c.extType == 1 && dirSent ) { continue; } // one directional light per frame
+
+        RgLightInfo base = c.base;
+        base.pNext = NULL;
+
+        RgLightBoundsAndCookieEXT bc;
+        memset( &bc, 0, sizeof( bc ) );
+        if ( c.hasBC ) {
+            bc = c.bc;
+            bc.pNext = NULL;
+            bc.pCookieTextureName = c.cookieName[0] ? c.cookieName : NULL;
+            bc.pFalloffTextureName = c.falloffName[0] ? c.falloffName : NULL;
+        }
+        RgLightAdditionalEXT volTag;
+        memset( &volTag, 0, sizeof( volTag ) );
+        volTag.sType = RG_STRUCTURE_TYPE_LIGHT_ADDITIONAL_EXT;
+        volTag.flags = RG_LIGHT_ADDITIONAL_VOLUMETRIC;
+        volTag.lightstyle = -1;
+        const bool winner = rt_volumetric_select.GetBool() && ( c.uid == s_volumetricWinner );
+        void *tail = winner ? (void *)&volTag : NULL;
+
+        RgLightDirectionalEXT dir;
+        RgLightSpotEXT spot;
+        RgLightSphericalEXT sph;
+        const char *kind = "SPHERE";
+        idVec3 pos( 0.0f, 0.0f, 0.0f );
+        idVec3 d( 0.0f, 0.0f, 0.0f );
+        float radius = 0.0f, intensity = 0.0f, aIn = 0.0f, aOut = 0.0f;
+        bool hasDir = false;
+        RgColor4DPacked32 color = 0;
+
+        if ( c.extType == 1 ) {
+            dir = c.dir;
+            dir.pNext = c.hasBC ? (void *)&bc : tail;
+            if ( c.hasBC ) { bc.pNext = tail; }
+            base.pNext = &dir;
+            dirSent = true;
+            kind = "DIR"; hasDir = true;
+            intensity = c.dir.intensity; color = c.dir.color;
+            d = RTGL_F3( c.dir.direction );
+        } else if ( c.extType == 2 ) {
+            spot = c.spot;
+            spot.pNext = c.hasBC ? (void *)&bc : tail;
+            if ( c.hasBC ) { bc.pNext = tail; }
+            base.pNext = &spot;
+            kind = "SPOT"; hasDir = true;
+            intensity = c.spot.intensity; color = c.spot.color;
+            radius = c.spot.radius;
+            pos = RTGL_F3( c.spot.position );
+            d = RTGL_F3( c.spot.direction );
+            const float rad2deg = 180.0f / 3.14159265358979323846f;
+            aIn = c.spot.angleInner * rad2deg;
+            aOut = c.spot.angleOuter * rad2deg;
+        } else {
+            sph = c.sph;
+            sph.pNext = c.hasBC ? (void *)&bc : tail;
+            if ( c.hasBC ) { bc.pNext = tail; }
+            base.pNext = &sph;
+            intensity = c.sph.intensity; color = c.sph.color;
+            radius = c.sph.radius;
+            pos = RTGL_F3( c.sph.position );
+        }
+
+        const RgResult r = rg.rgUploadLight( &base );
+        if ( r == RG_RESULT_SUCCESS ) {
+            g_rtglStats.lightsUploaded++;
+            if ( c.extType == 1 ) { g_rtglStats.directionalLights++; }
+            else if ( c.extType == 2 ) { g_rtglStats.spotLights++; }
+            else { g_rtglStats.sphereLights++; }
+        } else {
+            g_rtglStats.failedLightUploads++;
+            g_rtglStats.skippedLights++;
+        }
+        RTGL_DumpLight( c.uid, kind, pos, radius, intensity, color, hasDir, d, aIn, aOut,
+                        r == RG_RESULT_SUCCESS ? "ok" : "UPLOAD_FAIL" );
+        const int vizMode = rt_dbg_lightViz.GetInteger();
+        if ( vizMode > 0 && radius > 0.0f ) {
+            RTGL_EmitLightViz( pos, radius, color, vizMode, c.uid );
+        }
+    }
+}
+
 // Build + upload a single light. C++98: zero-init structs then fill fields.
-static void RTGL_UploadOneLight( const viewLight_t *vLight, const idVec3 &camPos ) {
+static void RTGL_UploadOneLight( const viewLight_t *vLight, const idVec3 &camPos, bool captureOnly = false ) {
     const idRenderLightLocal *ldef = vLight->lightDef;
     if ( !ldef ) { g_rtglStats.skippedLights++; return; }
     const renderLight_t &p = ldef->parms;
@@ -628,9 +835,11 @@ static void RTGL_UploadOneLight( const viewLight_t *vLight, const idVec3 &camPos
         d.angularDiameterDegrees = 0.5f;
         d.pNext = isVolumetricWinner ? &volTag : NULL;
         base.pNext = &d;
-        r = rg.rgUploadLight( &base );
-        if ( r == RG_RESULT_SUCCESS ) { g_rtglStats.directionalLights++; }
-        RTGL_DumpLight( uid, "DIR", pos, 0.0f, dirIntensity, color, true, dir, 0.0f, 0.0f, r == RG_RESULT_SUCCESS ? "ok" : "UPLOAD_FAIL" );
+        if ( !captureOnly ) {
+            r = rg.rgUploadLight( &base );
+            if ( r == RG_RESULT_SUCCESS ) { g_rtglStats.directionalLights++; }
+            RTGL_DumpLight( uid, "DIR", pos, 0.0f, dirIntensity, color, true, dir, 0.0f, 0.0f, r == RG_RESULT_SUCCESS ? "ok" : "UPLOAD_FAIL" );
+        }
 
     } else if ( !p.pointLight ) {
         // Projected / cookie light -> RgLightSpotEXT.
@@ -678,9 +887,11 @@ static void RTGL_UploadOneLight( const viewLight_t *vLight, const idVec3 &camPos
             else         { s.pNext = &volTag; }
         }
         base.pNext = &s;
-        r = rg.rgUploadLight( &base );
-        if ( r == RG_RESULT_SUCCESS ) { g_rtglStats.spotLights++; }
-        RTGL_DumpLight( uid, "SPOT", emitterPos, spotRadius, intensity, color, true, dir, outerDeg * 0.6f, outerDeg, r == RG_RESULT_SUCCESS ? "ok" : "UPLOAD_FAIL" );
+        if ( !captureOnly ) {
+            r = rg.rgUploadLight( &base );
+            if ( r == RG_RESULT_SUCCESS ) { g_rtglStats.spotLights++; }
+            RTGL_DumpLight( uid, "SPOT", emitterPos, spotRadius, intensity, color, true, dir, outerDeg * 0.6f, outerDeg, r == RG_RESULT_SUCCESS ? "ok" : "UPLOAD_FAIL" );
+        }
 
     } else {
         // Omni point light -> RgLightSphericalEXT.
@@ -703,10 +914,17 @@ static void RTGL_UploadOneLight( const viewLight_t *vLight, const idVec3 &camPos
             else         { sph.pNext = &volTag; }
         }
         base.pNext = &sph;
-        r = rg.rgUploadLight( &base );
-        if ( r == RG_RESULT_SUCCESS ) { g_rtglStats.sphereLights++; }
-        idVec3 noDir( 0.0f, 0.0f, 0.0f );
-        RTGL_DumpLight( uid, "SPHERE", pos, radius, intensity, color, false, noDir, 0.0f, 0.0f, r == RG_RESULT_SUCCESS ? "ok" : "UPLOAD_FAIL" );
+        if ( !captureOnly ) {
+            r = rg.rgUploadLight( &base );
+            if ( r == RG_RESULT_SUCCESS ) { g_rtglStats.sphereLights++; }
+            idVec3 noDir( 0.0f, 0.0f, 0.0f );
+            RTGL_DumpLight( uid, "SPHERE", pos, radius, intensity, color, false, noDir, 0.0f, 0.0f, r == RG_RESULT_SUCCESS ? "ok" : "UPLOAD_FAIL" );
+        }
+    }
+
+    if ( captureOnly ) {
+        RTGL_CacheCapture( uid, &base );
+        return;
     }
 
     // (A) Debug viz: show the light's true position + uploaded radius. Only
@@ -851,19 +1069,42 @@ void RTGL_SubmitLights( const void *cmdHead ) {
     if ( s_dumpLightsThisFrame ) { common->Printf( "[RTGL L] === frame %d light list (rt_dbg_dumpLights=%d cam=(%8.1f %8.1f %8.1f), nearest first) ===\n", g_rtglFrameIndex, dumpInterval, s_dumpCamPos.x, s_dumpCamPos.y, s_dumpCamPos.z ); }
     if ( s_dumpLightsThisFrame ) { common->Printf( "[RTGL L] note: pos/radius RAW Doom units; I=rt_light_intensity; d=dist to cam; aabb=world light bound; RTGL1 radiance=I/(pi*radius*radius)\n" ); }
 
-    for ( const emptyCommand_t *c = cmd; c; c = (const emptyCommand_t *)c->next ) {
-        if ( c->commandId != RC_DRAW_VIEW ) { continue; }
-        const drawSurfsCommand_t *dv = (const drawSurfsCommand_t *)c;
-        const viewDef_t *v = dv->viewDef;
-        if ( !v ) { continue; }
-        if ( rt_dbg_skipSubViews.GetBool() &&
-             ( v->isSubview || v->isMirror || v->isXraySubview ) ) {
-            continue;
+    if ( rt_light_stableSet.GetBool() ) {
+        RTGL_StableMapCheck();
+        // Phase 1: refresh the union from this frame's viewLights (capture only,
+        // no upload). Every light ever seen stays in the cache.
+        for ( const emptyCommand_t *c = cmd; c; c = (const emptyCommand_t *)c->next ) {
+            if ( c->commandId != RC_DRAW_VIEW ) { continue; }
+            const drawSurfsCommand_t *dv = (const drawSurfsCommand_t *)c;
+            const viewDef_t *v = dv->viewDef;
+            if ( !v ) { continue; }
+            if ( rt_dbg_skipSubViews.GetBool() &&
+                 ( v->isSubview || v->isMirror || v->isXraySubview ) ) {
+                continue;
+            }
+            if ( !rt_light_enable.GetBool() ) { break; }
+            for ( const viewLight_t *vl = v->viewLights; vl; vl = vl->next ) {
+                g_rtglStats.lightsSeen++;
+                RTGL_UploadOneLight( vl, v->renderView.vieworg, true );
+            }
         }
-        if ( !rt_light_enable.GetBool() ) { break; } // sun-only: still go to sun below
-        for ( const viewLight_t *vl = v->viewLights; vl; vl = vl->next ) {
-            g_rtglStats.lightsSeen++;
-            RTGL_UploadOneLight( vl, v->renderView.vieworg );
+        // Phase 2: upload the whole stable union (view-independent membership).
+        RTGL_UploadCachedLights();
+    } else {
+        for ( const emptyCommand_t *c = cmd; c; c = (const emptyCommand_t *)c->next ) {
+            if ( c->commandId != RC_DRAW_VIEW ) { continue; }
+            const drawSurfsCommand_t *dv = (const drawSurfsCommand_t *)c;
+            const viewDef_t *v = dv->viewDef;
+            if ( !v ) { continue; }
+            if ( rt_dbg_skipSubViews.GetBool() &&
+                 ( v->isSubview || v->isMirror || v->isXraySubview ) ) {
+                continue;
+            }
+            if ( !rt_light_enable.GetBool() ) { break; } // sun-only: still go to sun below
+            for ( const viewLight_t *vl = v->viewLights; vl; vl = vl->next ) {
+                g_rtglStats.lightsSeen++;
+                RTGL_UploadOneLight( vl, v->renderView.vieworg );
+            }
         }
     }
 

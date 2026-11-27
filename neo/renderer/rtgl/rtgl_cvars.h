@@ -69,6 +69,7 @@ extern idCVar rt_light_skipNoInteractions; // 0 = keep lights without visible su
 extern idCVar rt_light_maxRadius;          // skip lights with raw radius > maxRadius (default 3500, culls sky domes >4800)
 extern idCVar rt_light_cullFrustumBounds;  // 0 = off, let GPU OBB clipping handle light volume bounds (default 0)
 extern idCVar rt_light_useBoundsAndCookie; // 1 = pass Doom 3 OBB/frustum lightProject + cookie/falloff textures to RTGL1
+extern idCVar rt_light_stableSet;         // 1 = upload a view-independent union of all seen lights (decouple volumetric injection from per-view culled viewLights)
 extern idCVar rt_sun_enable;            // inject one directional "sun" (debug / ambient fill)
 extern idCVar rt_sun_intensity;         // sun illuminance (lux-like)
 extern idCVar rt_sun_dirX;              // sun direction (from sun toward scene)
@@ -94,9 +95,14 @@ extern idCVar rt_volume_lightMult;       // multiplier on the selected volumetri
 extern idCVar rt_volume_emissive;        // 1 = inject static emissive surfaces into volumetric fog (ILLUMINATION_VOLUME)
 extern idCVar rt_volume_emissive_mult;   // intensity of the emissive-surface contribution to volumetric fog
 extern idCVar rt_volumetric_select;      // 1 = pick portal-visible light with largest screen area
-// P0 scaffolding: master switch for the all-light volumetric fog upgrade.
-// Not wired into RgDrawFrameVolumetricParams yet (no visual effect in P0).
+// All-light volumetric fog (P1): gate + independent injection intensity.
 extern idCVar rt_volume_allLights;       // 1 = inject all lights into volumetric fog (P1 compute pass)
 extern idCVar rt_volume_allLights_mult;  // intensity of the all-light injection (independent of other mults)
+// P5: runtime tuning of the per-light volumetric fog shadow maps (P2/P3).
+extern idCVar rt_volume_shadowMapSize;    // active octahedral shadow-map resolution (default 128)
+extern idCVar rt_volume_shadowBias;       // constant depth bias in world units (default 2.0)
+extern idCVar rt_volume_shadowBiasSlope;  // slope depth bias per world unit (default 0.01)
+extern idCVar rt_volume_maxLightsPerCell; // per-froxel light cap (default 16)
+extern idCVar rt_volume_pointShadows;     // 1 = trace/use point-light shadow maps; 0 = leaking (V=1)
 
 #endif // __D3_RTGL_CVARS_H__

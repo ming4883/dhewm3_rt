@@ -218,18 +218,33 @@ idCVar rt_volume_assymetry(    "rt_volume_assymetry",    "0.5",  CVAR_RENDERER |
                                "phase-function anisotropy g [-1..1]; 0 = isotropic" );
 idCVar rt_volume_lightMult(    "rt_volume_lightMult",    "1.0",  CVAR_RENDERER | CVAR_FLOAT,
                                "multiplier on the selected volumetric light" );
-idCVar rt_volumetric_select(   "rt_volumetric_select",   "1",    CVAR_RENDERER | CVAR_BOOL,
+idCVar rt_volumetric_select(   "rt_volumetric_select",   "0",    CVAR_RENDERER | CVAR_BOOL,
                                "1 = tag the portal-visible viewLight with the largest on-screen area as the volumetric light" );
 idCVar rt_volume_emissive(     "rt_volume_emissive",     "1",    CVAR_RENDERER | CVAR_BOOL,
                                "1 = inject all static emissive surfaces into the volumetric fog (uses RTGL1 ILLUMINATION_VOLUME)" );
 idCVar rt_volume_emissive_mult("rt_volume_emissive_mult", "10",  CVAR_RENDERER | CVAR_FLOAT,
                                "intensity of the emissive-surface contribution to volumetric fog (independent of rt_volume_lightMult)" );
-// P0 scaffolding: declared + compiled, not consumed yet. Future phases will
-// map this into RgDrawFrameVolumetricParams to gate all-light injection.
-idCVar rt_volume_allLights(    "rt_volume_allLights",    "0",   CVAR_RENDERER | CVAR_BOOL,
+// All-light volumetric fog (P1): gate + independent injection intensity.
+idCVar rt_volume_allLights(    "rt_volume_allLights",    "1",   CVAR_RENDERER | CVAR_BOOL,
                                "1 = inject all lights into volumetric fog (P1 compute pass; 0 keeps legacy single-light path)" );
 idCVar rt_volume_allLights_mult("rt_volume_allLights_mult", "1.0", CVAR_RENDERER | CVAR_FLOAT,
                                "intensity of the all-light injection into volumetric fog (independent of rt_volume_lightMult / rt_volume_emissive_mult)" );
+// P5: runtime tuning of the per-light volumetric fog shadow maps (P2/P3).
+// Defaults reproduce P2-P4 behavior. All non-ARCHIVE, CVAR_RENDERER.
+idCVar rt_volume_shadowMapSize(    "rt_volume_shadowMapSize",    "128", CVAR_RENDERER | CVAR_INTEGER,
+                                   "active octahedral shadow-map resolution per light (8..128); lower = cheaper, coarser shadows" );
+idCVar rt_volume_shadowBias(       "rt_volume_shadowBias",       "2.0", CVAR_RENDERER | CVAR_FLOAT,
+                                   "constant depth bias in world units for froxel shadow lookups (>=0)" );
+idCVar rt_volume_shadowBiasSlope(  "rt_volume_shadowBiasSlope",  "0.01", CVAR_RENDERER | CVAR_FLOAT,
+                                   "slope depth bias per world unit; helps avoid acne on distant froxels (>=0)" );
+idCVar rt_volume_maxLightsPerCell( "rt_volume_maxLightsPerCell", "16",  CVAR_RENDERER | CVAR_INTEGER,
+                                   "max lights evaluated per froxel (1..16); also caps shadow-map layers" );
+idCVar rt_volume_pointShadows(     "rt_volume_pointShadows",     "1",   CVAR_RENDERER | CVAR_BOOL,
+                                   "1 = trace and use point-light volumetric shadow maps; 0 = skip (leaking V=1)" );
+
+// P8: decouple volumetric injection from the per-view culled viewLights chain.
+idCVar rt_light_stableSet(         "rt_light_stableSet",          "1",  CVAR_RENDERER | CVAR_BOOL,
+                                   "1 = upload a view-independent union of all seen lights (stable froxel injection); 0 = legacy per-frame viewLights" );
 
 // ---------------------------------------------------------------------------
 // shared state
@@ -617,6 +632,18 @@ void RTGL_EndFrame( void ) {
                               : 0.0f;
     volum.allowTintUnderwater = false;
     volum.underwaterColor = RTGL_V3( 0.0f, 0.0f, 0.0f );
+    // P5: shadow-map tuning. RTGL1 clamps these again before uploading to
+    // ShGlobalUniform; clamp here too so a bad console value can never reach
+    // the ABI. These are independent of allLightsMult / lightMultiplier /
+    // emissiveMult (no double-counting of intensity).
+    volum.shadowMapSize = idMath::ClampInt( 8, 128, rt_volume_shadowMapSize.GetInteger() );
+    volum.shadowBias = idMath::ClampFloat( 0.0f, 1000.0f, rt_volume_shadowBias.GetFloat() );
+    volum.shadowBiasSlope = idMath::ClampFloat( 0.0f, 1.0f, rt_volume_shadowBiasSlope.GetFloat() );
+    volum.maxLightsPerCell = idMath::ClampInt( 1, 16, rt_volume_maxLightsPerCell.GetInteger() );
+    volum.pointShadowsEnable = rt_volume_pointShadows.GetBool();
+    volum._pad0 = 0;
+    volum._pad1 = 0;
+    volum._pad2 = 0;
     // Re-point texParams to volum (illum -> texParams -> volum -> tnmp).
     texParams.pNext = &volum;
 
