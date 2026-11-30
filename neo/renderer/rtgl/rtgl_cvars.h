@@ -29,7 +29,8 @@ extern idCVar rt_refr_waveSpeed;
 extern idCVar rt_refr_waveStrength;
 extern idCVar rt_raster_distortion;   // 1 = defer heat haze and air distortion for custom raster pass
 extern idCVar rt_raster_distortScale; // global amplitude scale for the custom-pass heat-haze distortion (default 0.25 = 1/4 of the old strength)
-extern idCVar rt_raster_distortDepthBias; // occlusion depth bias for heat-haze quads vs opaque scene (window depth [0,1])
+extern idCVar rt_raster_distortDepthBias; // occlusion bias for heat-haze quads vs opaque scene (LINEAR eye-distance, world units)
+extern idCVar rt_raster_hazeOcclusion;   // 1 = linear-space occlusion for heat haze (default); 0 = disable
 extern idCVar rt_dbg_disableRaster;   // DIAG: set RgDrawFrameInfo.disableRasterization (kill RTGL1 rasterizer)
 extern idCVar rt_dbg_resetHistory;    // DIAG: set RgDrawFrameInfo.resetHistory (drop temporal accumulation)
 extern idCVar rt_dbg_disableRTGeom;   // DIAG: set RgDrawFrameInfo.disableRayTracedGeometry (kill BLAS/RT geometry)

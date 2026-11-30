@@ -32,6 +32,15 @@ extern int                g_rtglWidth;         // current framebuffer width (fro
 extern int                g_rtglHeight;        // current framebuffer height (from BeginFrame)
 extern bool               g_rtglCameraUploaded;// set once a camera was uploaded this frame
 
+// Single source of truth for the camera clip planes uploaded to RTGL1. Doom 3
+// uses an infinite-far GL projection (r_znear, default 3), while RTGL1 builds
+// a finite-far Vulkan projection from these two values. The heat-haze custom
+// pass inverts the Vulkan window depth back to LINEAR eye distance using the
+// same near/far (RsHeatHaze.frag), so all three must stay identical or the
+// occlusion compare drifts. Keep the fallback camera in sync too.
+static const float RTGL_RT_CAMERA_NEAR = 3.0f;   // == r_znear default
+static const float RTGL_RT_CAMERA_FAR  = 10000.0f;
+
 bool RTGL_FrameActive( void );                 // instance active + rgStartFrame done
 
 // helpers (rtgl_main.cpp)

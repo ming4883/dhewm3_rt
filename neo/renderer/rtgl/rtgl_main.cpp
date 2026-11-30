@@ -167,8 +167,10 @@ idCVar rt_raster_distortion(  "rt_raster_distortion",   "1", CVAR_RENDERER | CVA
                                "enable deferred rasterization for heat haze and air distortion effects" );
 idCVar rt_raster_distortScale("rt_raster_distortScale", "0.25", CVAR_RENDERER | CVAR_FLOAT,
                                "global amplitude scale for the custom-pass heat-haze distortion (0.25 = 1/4 of the original strength)" );
-idCVar rt_raster_distortDepthBias("rt_raster_distortDepthBias", "0.002", CVAR_RENDERER | CVAR_FLOAT,
-                               "occlusion depth bias for heat-haze quads vs the opaque scene (window depth [0,1]; raise if haze is wrongly clipped at occluder edges)" );
+idCVar rt_raster_distortDepthBias("rt_raster_distortDepthBias", "1.0", CVAR_RENDERER | CVAR_FLOAT,
+                               "occlusion bias for heat-haze quads vs the opaque scene, in LINEAR eye-distance Doom world units (default 1.0; occluder must be at least this far in front of the quad to clip it)" );
+idCVar rt_raster_hazeOcclusion(  "rt_raster_hazeOcclusion",    "1",   CVAR_RENDERER | CVAR_BOOL,
+                               "1 = clip heat-haze quads hidden behind closer opaque geometry (linear-space depth compare); 0 = disable occlusion (A/B)" );
 idCVar rt_dbg_disableRaster(  "rt_dbg_disableRaster",   "0", CVAR_RENDERER | CVAR_BOOL,
                                "DIAG: force RgDrawFrameInfo.disableRasterization=1 (if grey board vanishes, it comes from RTGL1 rasterizer channel)" );
 idCVar rt_dbg_resetHistory(   "rt_dbg_resetHistory",    "0", CVAR_RENDERER | CVAR_BOOL,
@@ -568,8 +570,10 @@ static void RTGL_DefaultCamera( void ) {
     float w = ( g_rtglWidth  > 0 ) ? (float)g_rtglWidth  : 640.0f;
     float h = ( g_rtglHeight > 0 ) ? (float)g_rtglHeight : 480.0f;
     cam.aspect = w / h;
-    cam.cameraNear = 0.1f;
-    cam.cameraFar = 10000.0f;
+    // Keep in sync with RTGL_UploadCamera (r_znear) and RsHeatHaze.frag's
+    // linearization; see RTGL_RT_CAMERA_NEAR/FAR in rtgl_internal.h.
+    cam.cameraNear = RTGL_RT_CAMERA_NEAR;
+    cam.cameraFar  = RTGL_RT_CAMERA_FAR;
     cam.pView = NULL;
     RgResult r = rg.rgUploadCamera( &cam );
     if ( r != RG_RESULT_SUCCESS ) common->Warning( "RTGL_EndFrame: rgUploadCamera failed (%s)", RTGL_ResultString( r ) );

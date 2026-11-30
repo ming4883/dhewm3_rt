@@ -18,7 +18,7 @@
 // magic/version guard the packer <-> drawer contract.
 // ---------------------------------------------------------------------------
 #define RG_CUSTOM_PASS_HEATHAZE_MAGIC      0x48485A31u /* "HHZ1" */
-#define RG_CUSTOM_PASS_HEATHAZE_VERSION    2u
+#define RG_CUSTOM_PASS_HEATHAZE_VERSION    3u
 #define RG_CUSTOM_PASS_HEATHAZE_MAX_QUADS 64
 
 typedef struct RgCustomPassHeatHazeQuad
@@ -34,9 +34,13 @@ typedef struct RgCustomPassHeatHazeQuad
     float strength;
     /* Edge feather width in normalized units (mask). */
     float maskFeather;
-    /* Representative window depth [0,1] of this quad (nearest vertex), used
-       for occlusion against the opaque scene's DEPTH_NDC in the frag shader. */
-    float depthNdc;
+    /* Representative LINEAR eye distance (Doom world units) of this quad's
+       nearest vertex (= -viewSpace.z). Compared in linear space against the
+       opaque scene's DEPTH_NDC (inverted with cameraNear/cameraFar in
+       RsHeatHaze.frag). Using window depth here was wrong: the bias cvar was
+       in reciprocal-depth units, so its world-distance tolerance grew with
+       distance and occlusion silently failed for nearby occluders. */
+    float eyeDist;
 } RgCustomPassHeatHazeQuad;
 
 typedef struct RgCustomPassHeatHazeFrame

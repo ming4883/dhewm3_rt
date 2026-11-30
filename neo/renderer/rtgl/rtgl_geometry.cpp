@@ -849,15 +849,17 @@ static bool RTGL_ProjectVertexToScreen( const idVec3 &v,
     float cz = proj[2]*ex + proj[6]*ey + proj[10]*ez + proj[14]*ew;
     float cw = proj[3]*ex + proj[7]*ey + proj[11]*ez + proj[15]*ew;
     if ( cw <= 0.0001f ) { return false; }
+    (void)cz;
     float ndcX = cx / cw;   // [-1,1]
     float ndcY = cy / cw;   // [-1,1], +Y up
-    // Doom3 uses a GL [-1,1] NDC z; convert to window depth [0,1] (near=0,
-    // far=1) so it is comparable to RTGL1's framebufDepthNdc (Vulkan [0,1]).
-    // The two projections differ slightly in their near/far mapping, but both
-    // are monotonic in eye distance; the compare in RsHeatHaze.frag uses a
-    // small bias to absorb the difference at the occlusion boundary.
-    float ndcZ = cz / cw;   // [-1,1]
-    outZ = ndcZ * 0.5f + 0.5f;  // [0,1] window depth
+    // LINEAR eye distance in Doom world units. Doom 3's modelViewMatrix has
+    // w=1 and view-space z = -distance, so -ez IS the eye distance. Unlike
+    // window depth it is projection-independent: Doom uses an infinite-far GL
+    // projection while RTGL1 uses a finite-far Vulkan one, but both agree on
+    // this linear value. The frag shader inverts RTGL1's window depth back to
+    // the same linear space before comparing (RsHeatHaze.frag). outZ now
+    // carries this linear distance, NOT a [0,1] window depth.
+    outZ = -ez;
     outX = ( ndcX + 1.0f ) * 0.5f;        // [0,1] left->right
     outY = 1.0f - ( ndcY + 1.0f ) * 0.5f; // [0,1] top->bottom
     return true;
@@ -889,7 +891,7 @@ static void RTGL_BuildHeatHazePayload( const viewDef_t *camView ) {
         const float *mv = ds.space->modelViewMatrix;
 
         float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
-        float minZ = 1e9f;  // nearest (smallest window depth) of the quad's verts
+        float minZ = 1e9f;  // nearest (smallest LINEAR eye distance) of the quad's verts
         int visible = 0;
         for ( int k = 0; k < ds.geo->numVerts; k++ ) {
             float sx, sy, sz;
@@ -911,11 +913,11 @@ static void RTGL_BuildHeatHazePayload( const viewDef_t *camView ) {
         q.strength = ds.deformMag;
         if ( q.strength <= 0.0f || q.strength > 8.0f ) { q.strength = 1.0f; }
         q.maskFeather = 0.12f;
-        // Representative depth of the haze quad in window [0,1]. The nearest
-        // vertex is used so a quad that straddles an occluder is (conservatively)
-        // not drawn in front of it. Compared against the scene DEPTH_NDC in the
-        // fragment shader to clip away occluded distortion.
-        q.depthNdc = ( minZ < 1e8f ) ? minZ : 0.0f;
+        // Representative LINEAR eye distance of the haze quad (Doom units).
+        // The nearest vertex is used so a quad that straddles an occluder is
+        // (conservatively) not drawn in front of it. Compared against the scene
+        // DEPTH_NDC inverted to linear distance in the fragment shader.
+        q.eyeDist = ( minZ < 1e8f ) ? minZ : 0.0f;
     }
 }
 

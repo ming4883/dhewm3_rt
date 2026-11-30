@@ -39,7 +39,7 @@ struct HeatHazePush
     float rect[ 4 ];   // x, y, w, h
     float anim[ 4 ];   // time, ior, waveSpeed, waveStrength
     float quad[ 4 ];   // phase, strength, maskFeather, aspect
-    float misc[ 4 ];   // depthNdc, distortScale, depthBias, unused
+    float misc[ 4 ];   // eyeDist(linear), distortScale, depthBias(world units), cameraNear
 };
 
 namespace
@@ -668,10 +668,14 @@ void RGAPI_CALL RTGL_HeatHaze_CustomPass(
         pc.quad[ 1 ] = q.strength;
         pc.quad[ 2 ] = q.maskFeather;
         pc.quad[ 3 ] = float( targetWidth ) / float( targetHeight > 0 ? targetHeight : 1 );
-        pc.misc[ 0 ] = q.depthNdc;                      // >=0 enables occlusion
+        // Occlusion is DISABLED when rt_raster_hazeOcclusion == 0: pass a
+        // negative eyeDist, which the frag shader treats as "skip occlusion".
+        pc.misc[ 0 ] = rt_raster_hazeOcclusion.GetBool() ? q.eyeDist : -1.0f;
         pc.misc[ 1 ] = rt_raster_distortScale.GetFloat(); // global amplitude scale (1/4 default)
-        pc.misc[ 2 ] = rt_raster_distortDepthBias.GetFloat(); // occlusion depth bias (cvar)
-        pc.misc[ 3 ] = 0.0f;
+        pc.misc[ 2 ] = rt_raster_distortDepthBias.GetFloat(); // occlusion bias in WORLD units
+        float camNear = r_znear.GetFloat();
+        if ( camNear <= 0.0f ) { camNear = RTGL_RT_CAMERA_NEAR; }
+        pc.misc[ 3 ] = camNear;                          // == near uploaded to RTGL1 (r_znear), for window-depth -> linear invert
 
         vkCmdPushConstants( cmd, g_pipelineLayout,
                             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
