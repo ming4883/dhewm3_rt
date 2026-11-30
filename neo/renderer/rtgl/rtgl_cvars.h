@@ -73,6 +73,7 @@ extern idCVar rt_light_maxRadius;          // skip lights with raw radius > maxR
 extern idCVar rt_light_cullFrustumBounds;  // 0 = off, let GPU OBB clipping handle light volume bounds (default 0)
 extern idCVar rt_light_useBoundsAndCookie; // 1 = pass Doom 3 OBB/frustum lightProject + cookie/falloff textures to RTGL1
 extern idCVar rt_light_stableSet;         // 1 = upload a view-independent union of all seen lights (decouple volumetric injection from per-view culled viewLights)
+extern idCVar rt_light_worldSet;          // Tier C: 1 = upload authoritative tr.primaryWorld->lightDefs[]; 0 = legacy viewLights/stableSet
 extern idCVar rt_sun_enable;            // inject one directional "sun" (debug / ambient fill)
 extern idCVar rt_sun_intensity;         // sun illuminance (lux-like)
 extern idCVar rt_sun_dirX;              // sun direction (from sun toward scene)

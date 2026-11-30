@@ -274,6 +274,17 @@ idCVar rt_volume_pointShadows(     "rt_volume_pointShadows",     "1",   CVAR_REN
 idCVar rt_light_stableSet(         "rt_light_stableSet",          "1",  CVAR_RENDERER | CVAR_BOOL,
                                    "1 = upload a view-independent union of all seen lights (stable froxel injection); 0 = legacy per-frame viewLights" );
 
+// Tier C (2026-11-30): authoritative world light set. Membership comes from
+// tr.primaryWorld->lightDefs[] (the engine live world), NOT from the frustum/
+// portal-culled viewLights chain and NOT from the "all lights ever seen"
+// stableSet cache. A freed transient light (muzzle flash) NULLs its slot and
+// disappears the same frame; membership is view-independent so both DI and
+// volumetric injection stay stable on camera turn. This subsumes the goal of
+// rt_light_stableSet=1 without its "transient light sticks forever" tradeoff.
+// Set 0 to fall back exactly to the legacy viewLights / stableSet behaviour.
+idCVar rt_light_worldSet(          "rt_light_worldSet",           "1",  CVAR_RENDERER | CVAR_BOOL,
+                                   "1 = upload tr.primaryWorld->lightDefs[] (authoritative world light set); 0 = legacy viewLights / rt_light_stableSet" );
+
 // ---------------------------------------------------------------------------
 // shared state
 // ---------------------------------------------------------------------------

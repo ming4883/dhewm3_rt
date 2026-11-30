@@ -7,6 +7,7 @@
 #ifdef D3_RTGL
 
 #include "renderer/rtgl/rtgl_internal.h"
+#include "renderer/RenderWorld_local.h"   // full idRenderWorldLocal for tr.primaryWorld->lightDefs (Tier C)
 
 // ===========================================================================
 // P4 - Lights
@@ -1039,6 +1040,27 @@ static void RTGL_PickVolumetricLight( const void *cmdHead ) {
     s_volumetricWinner = bestUid;
 }
 
+// Tier C: build a lightweight viewLight_t shim from a world lightDef so the
+// existing RTGL_UploadOneLight conversion (color / cookie / projection / skip
+// rules) is reused unchanged. idRenderLightLocal already carries every derived
+// field the backend needs -- tr_light.cpp:505-509 simply copies them into the
+// per-view viewLight_t each frame. The only genuinely view-only fields are the
+// evaluated shaderRegisters and the interaction/scissor lists; with those left
+// NULL the colour falls back to parms.shaderParms and the interaction-based
+// skip (rt_light_skipNoInteractions) is off by default. Documented tradeoff.
+static void RTGL_UploadWorldLight( idRenderLightLocal *ldef, const idVec3 &camPos ) {
+    viewLight_t vl;
+    memset( &vl, 0, sizeof( vl ) );
+    vl.lightDef           = ldef;
+    vl.globalLightOrigin  = ldef->globalLightOrigin;
+    for ( int i = 0; i < 4; i++ ) { vl.lightProject[i] = ldef->lightProject[i]; }
+    vl.lightShader        = ldef->lightShader;
+    vl.falloffImage       = ldef->falloffImage;
+    vl.frustumTris        = ldef->frustumTris;
+    vl.shaderRegisters    = NULL;   // -> RTGL_LightColor uses parms.shaderParms
+    RTGL_UploadOneLight( &vl, camPos );
+}
+
 void RTGL_SubmitLights( const void *cmdHead ) {
     if ( !RTGL_FrameActive() || !rg.rgUploadLight ) { return; }
     if ( !rt_light_enable.GetBool() && !rt_sun_enable.GetBool() ) { return; }
@@ -1069,7 +1091,23 @@ void RTGL_SubmitLights( const void *cmdHead ) {
     if ( s_dumpLightsThisFrame ) { common->Printf( "[RTGL L] === frame %d light list (rt_dbg_dumpLights=%d cam=(%8.1f %8.1f %8.1f), nearest first) ===\n", g_rtglFrameIndex, dumpInterval, s_dumpCamPos.x, s_dumpCamPos.y, s_dumpCamPos.z ); }
     if ( s_dumpLightsThisFrame ) { common->Printf( "[RTGL L] note: pos/radius RAW Doom units; I=rt_light_intensity; d=dist to cam; aabb=world light bound; RTGL1 radiance=I/(pi*radius*radius)\n" ); }
 
-    if ( rt_light_stableSet.GetBool() ) {
+    if ( rt_light_worldSet.GetBool() ) {
+        // Tier C: authoritative, view-independent world light set. Every lightDef
+        // that currently exists is uploaded; FreeLightDef() NULLs its slot, so a
+        // transient light (muzzle flash) is gone the frame it is freed. No
+        // frustum/portal culling (no view pop) and no "ever seen" union cache
+        // (no stale light). uid = index*2+1 is monotonic in lightDefs index, so
+        // the upload order -- and thus the injection front-N prefix -- is stable.
+        if ( rt_light_enable.GetBool() && tr.primaryWorld ) {
+            const idList<idRenderLightLocal*> &defs = tr.primaryWorld->lightDefs;
+            for ( int i = 0; i < defs.Num(); i++ ) {
+                idRenderLightLocal *ldef = defs[i];
+                if ( !ldef ) { continue; }
+                g_rtglStats.lightsSeen++;
+                RTGL_UploadWorldLight( ldef, s_dumpCamPos );
+            }
+        }
+    } else if ( rt_light_stableSet.GetBool() ) {
         RTGL_StableMapCheck();
         // Phase 1: refresh the union from this frame's viewLights (capture only,
         // no upload). Every light ever seen stays in the cache.
