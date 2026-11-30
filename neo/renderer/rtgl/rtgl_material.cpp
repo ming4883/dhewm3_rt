@@ -797,6 +797,34 @@ void RTGL_ClassifyMaterial( const idMaterial *mat,
         return;
     }
 
+    // Spectrum ("invisible ink") surfaces (2026-11-29 additive-blend fix).
+    // In Doom 3's ARB2 renderer a `translucent` + `blend diffusemap` material
+    // is drawn into translucentInteractions with additive GL_ONE,GL_ONE, so a
+    // 24-bit texture with a black background (textures/hell/pentastic1,
+    // textures/decals/symbol_letters_31d) contributes ONLY its bright pixels
+    // and the black stays transparent -- the pentagram / runes glow over the
+    // scene. `blend diffusemap` does NOT set drawStateBits (Material.cpp:850
+    // only sets lighting=SL_DIFFUSE), so these stages miss the
+    // `dst == GLS_DSTBLEND_ONE` additive branch below. RTGL1's
+    // ToPipelineState() selects PipelineStateFlagBits::ADDITIVE only when
+    // TRANSLUCENT is set AND emissive > FLT_EPSILON; with emissive == 0 it
+    // falls back to SRC_ALPHA/ONE_MINUS_SRC_ALPHA and, because these TGAs have
+    // no alpha channel (a == 255), the black texels overwrite the lit scene as
+    // an OPAQUE DARK RECTANGLE instead of adding light (the dark panel behind
+    // the pentagram in the mc_underground cutscene).
+    // Give spectrum surfaces the same tiny epsilon emissive used for flares /
+    // sprites: just enough (> FLT_EPSILON) to select the ADDITIVE pipeline,
+    // while writing a negligible outScreenEmission so bloom does not blow out.
+    // Visibility is controlled independently by rt_spectrum_mode's faithful
+    // gate in RTGL_SubmitSurf; this branch only fixes the BLEND MODE.
+    if ( mat && mat->Spectrum() != 0 && mat->Coverage() == MC_TRANSLUCENT &&
+         rt_spectrum_additive.GetBool() ) {
+        *outFlags = RG_MESH_PRIMITIVE_TRANSLUCENT |
+                    RG_MESH_PRIMITIVE_NO_SHADOW;
+        *outEmissive = 1e-4f;
+        return;
+    }
+
     if ( mat ) {
         // Heat haze / air distortion / screen warp (textures/sfx/vp1, vp1ghost, heatHaze):
         // Route them as ray-traced refractive WATER primitives in RTGL1!

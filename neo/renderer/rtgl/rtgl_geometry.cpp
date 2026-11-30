@@ -33,6 +33,13 @@ static idList<uint64_t>          s_objectIDs;       // P2.5 rt_dbg_validateIDs
 static bool                      s_submittedThisFrame = false;
 static bool                      s_dumpSurfsThisFrame = false;
 
+// P9: active "spectrum" (invisible-ink) light values collected from this
+// frame's viewLights. Doom 3 spectrum values seen in the shipped materials are
+// small integers (1, 2, 30, 31), so a fixed array + manual dedup is enough and
+// avoids relying on idList member APIs.
+static int                       s_activeSpectrums[ 64 ];
+static int                       s_numActiveSpectrums = 0;
+
 static idList<rtglDeferredPostSurf_t> g_deferredPostSurfs;
 
 // Per-frame payload handed to RTGL1 through
@@ -220,6 +227,55 @@ static void RTGL_UploadCamera( const viewDef_t *view ) {
     }
 }
 
+// P9: reconstruct Doom 3's invisible-ink gate (Interaction.cpp:894:
+// shader->Spectrum() == lightShader->Spectrum()) that RTGL's interaction-free
+// submission bypassed. Geometry is submitted BEFORE lights in
+// RTGL_SubmitFrameCommands, so scan the viewLights chains ourselves up front
+// and remember which spectrum values are active this frame.
+static void RTGL_ScanActiveSpectrums( const void *cmdHead ) {
+    s_numActiveSpectrums = 0;
+    const emptyCommand_t *cmd = (const emptyCommand_t *)cmdHead;
+    for ( const emptyCommand_t *c = cmd; c; c = (const emptyCommand_t *)c->next ) {
+        if ( c->commandId != RC_DRAW_VIEW ) { continue; }
+        const drawSurfsCommand_t *dv = (const drawSurfsCommand_t *)c;
+        const viewDef_t *v = dv->viewDef;
+        if ( !v ) { continue; }
+        // Match the geometry/light walkers' subview policy so the active set
+        // corresponds to lights from the same views we render.
+        if ( rt_dbg_skipSubViews.GetBool() &&
+             ( v->isSubview || v->isMirror || v->isXraySubview ) ) {
+            continue;
+        }
+        for ( const viewLight_t *vl = v->viewLights; vl; vl = vl->next ) {
+            const idMaterial *ls = vl->lightShader;
+            if ( !ls ) { continue; }
+            int sp = ls->Spectrum();
+            if ( sp == 0 ) { continue; }
+            bool found = false;
+            for ( int k = 0; k < s_numActiveSpectrums; k++ ) {
+                if ( s_activeSpectrums[ k ] == sp ) { found = true; break; }
+            }
+            if ( !found && s_numActiveSpectrums < 64 ) {
+                s_activeSpectrums[ s_numActiveSpectrums++ ] = sp;
+            }
+        }
+    }
+}
+
+static bool RTGL_SpectrumVisible( const idMaterial *mat ) {
+    int sp = mat ? mat->Spectrum() : 0;
+    if ( sp == 0 ) { return true; }            // ordinary surface: unaffected
+    int mode = rt_spectrum_mode.GetInteger();
+    if ( mode == 0 ) { return true; }           // always show (legacy RTGL bug)
+    if ( mode == 2 ) { return false; }          // always hide (kill switch)
+    // mode 1 (default): faithful gate -- visible only where a light of the
+    // same spectrum is active this frame.
+    for ( int k = 0; k < s_numActiveSpectrums; k++ ) {
+        if ( s_activeSpectrums[ k ] == sp ) { return true; }
+    }
+    return false;
+}
+
 static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
                              const idVec3 &camPos ) {
     g_rtglStats.drawSurfsSeen++;
@@ -269,6 +325,20 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
                 }
             }
         }
+    }
+    // P9: invisible-ink spectrum gate. Restore Doom 3's Interaction.cpp:894
+    // rule (surface spectrum must equal the illuminating light's spectrum)
+    // that RTGL's interaction-free submission bypassed. Drop a Spectrum()!=0
+    // surface unless a matching spectrum light is active this frame. Placed
+    // after the dump block so rt_dbg_dumpSurfs still reports these surfaces.
+    if ( !RTGL_SpectrumVisible( surf->material ) ) {
+        if ( s_dumpSurfsThisFrame ) {
+            common->Printf( "[RTGL_SPECTRUM_DROP] #%03d mat='%s' spectrum=%d activeSpectrums=%d -> NOT uploaded\n",
+                            ordinal, surf->material->GetName(),
+                            surf->material->Spectrum(), s_numActiveSpectrums );
+        }
+        g_rtglStats.skippedSurfs++;
+        return;
     }
     const srfTriangles_t *tri = surf->geo;
     if ( tri->numVerts <= 0 || tri->numIndexes <= 0 || !tri->verts || !tri->indexes ) {
@@ -857,6 +927,11 @@ void RTGL_SubmitCommands( const void *cmdHead ) {
     if ( !cmd ) {
         return;
     }
+
+    // P9: collect active spectrum values from this frame's viewLights BEFORE
+    // any geometry is submitted (geometry runs before lights in
+    // RTGL_SubmitFrameCommands), so the per-surface gate can consult them.
+    RTGL_ScanActiveSpectrums( cmd );
 
     int dumpN = rt_dbg_dumpSurfs.GetInteger();
     if ( dumpN == 1 ) {

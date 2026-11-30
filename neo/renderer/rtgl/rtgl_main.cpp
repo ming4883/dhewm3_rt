@@ -76,6 +76,32 @@ idCVar rt_emissive_enable(      "rt_emissive_enable",      "1", CVAR_RENDERER | 
                                 "1 = enable mesh light emission from blend-add surfaces (0 = disable); scale via rt_emissive_mult; 2026-11-14 restored" );
 idCVar rt_emissive_mult(        "rt_emissive_mult",        "1.0", CVAR_RENDERER | CVAR_FLOAT,
                                 "multiplier on surface emission when enabled (renders glowing fixture bulbs in screenEmission)" );
+// Invisible-ink ("spectrum") surfaces. Doom 3's ARB2 backend creates a
+// surface x light interaction ONLY when shader->Spectrum() ==
+// lightShader->Spectrum() (Interaction.cpp:894), so a spectrum pentagram /
+// energy web is visible only where a matching-spectrum light actually
+// illuminates it. RTGL bypasses the interaction table and submits every
+// drawSurf independently, which left these translucent surfaces permanently
+// visible (the mc_underground red-arc room). Restore the original gate:
+// collect active spectrum values from this frame's viewLights and submit a
+// Spectrum()!=0 surface only if that value is active.
+//   0 = always show (legacy RTGL behaviour / debug)
+//   1 = faithful gate (default)
+//   2 = always hide (cheap kill switch)
+idCVar rt_spectrum_mode(        "rt_spectrum_mode",        "1",   CVAR_RENDERER | CVAR_INTEGER,
+                                "invisible-ink spectrum surfaces: 0 = always show, 1 = faithful gate (show only where a matching spectrum light exists, default), 2 = always hide" );
+// Invisible-ink spectrum surfaces are `translucent` + `blend diffusemap`. In
+// Doom 3's ARB2 backend they are drawn in translucentInteractions with
+// additive GL_ONE,GL_ONE, so a 24-bit texture with a black background (e.g.
+// textures/hell/pentastic1) contributes ONLY its bright pixels -- the black
+// stays transparent and the symbols glow. `blend diffusemap` does not set
+// drawStateBits (Material.cpp:850 only sets lighting=SL_DIFFUSE), so these
+// stages miss the dst==GLS_DSTBLEND_ONE additive branch in the classifier and
+// RTGL1 falls back to SRC_ALPHA/ONE_MINUS_SRC_ALPHA; with the TGA alpha forced
+// to 255 this paints an OPAQUE DARK RECTANGLE. Route spectrum surfaces to the
+// ADDITIVE WORLD-raster pipeline instead. 0 = old alpha-blend behaviour (A/B).
+idCVar rt_spectrum_additive(    "rt_spectrum_additive",    "1",   CVAR_RENDERER | CVAR_BOOL,
+                                "1 = draw invisible-ink spectrum surfaces with additive blend (glowing, black = transparent, default); 0 = legacy alpha blend (opaque dark background)" );
 idCVar rt_normalmap_enable(    "rt_normalmap_enable",    "1", CVAR_RENDERER | CVAR_BOOL,
                                 "1 = bind the material bump stage as an in-memory tangent-space normal map (Plan B); 0 = off" );
 idCVar rt_ui_enable(           "rt_ui_enable",           "1", CVAR_RENDERER | CVAR_BOOL,
