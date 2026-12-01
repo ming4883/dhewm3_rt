@@ -72,6 +72,15 @@ idCVar rt_dbg_lightViz(    "rt_dbg_lightViz",    "0", CVAR_RENDERER | CVAR_INTEG
 // P3 material / decal handling (non-ARCHIVE on purpose)
 idCVar rt_decal_mode(           "rt_decal_mode",           "1", CVAR_RENDERER | CVAR_INTEGER,
                                 "multiply-blend decals: 0 legacy, 1 baked-alpha cutout (default), 2 skip, 3 DECAL overlay; bakes coverage alpha from RGB (decal TGAs have no alpha)" );
+// Dedicated multiply-blend pipeline for `blend filter` (gl_dst_color,gl_zero)
+// decals such as mcu_slimestain / stainwall / scorch / skid. Reproduces Doom 3
+// exactly: result.rgb = dst.rgb * tex.rgb, so WHITE texels are transparent
+// (identity), dark texels darken, and the already-lit floor's grate/normal-map
+// detail is preserved instead of being replaced by an opaque alpha-blended quad.
+// Uses the RAW texture (no baked coverage alpha) and RTGL1's WORLD rasterizer
+// with a dedicated DST_COLOR/ZERO pipeline state. 0 = old baked-alpha A/B.
+idCVar rt_decal_multiply(       "rt_decal_multiply",       "1", CVAR_RENDERER | CVAR_BOOL,
+                                "1 = draw blend filter decals with the dedicated gl_dst_color,gl_zero multiply pipeline (white=transparent, preserves floor detail, default); 0 = legacy baked-alpha cutout" );
 idCVar rt_emissive_enable(      "rt_emissive_enable",      "1", CVAR_RENDERER | CVAR_BOOL,
                                 "1 = enable mesh light emission from blend-add surfaces (0 = disable); scale via rt_emissive_mult; 2026-11-14 restored" );
 idCVar rt_emissive_mult(        "rt_emissive_mult",        "1.0", CVAR_RENDERER | CVAR_FLOAT,
@@ -120,8 +129,6 @@ idCVar rt_eye_worldRaster(      "rt_eye_worldRaster",      "1", CVAR_RENDERER | 
                                 "1 = draw eyeball/iris (DFRM_EYEBALL) materials via WORLD raster (alpha-tested, depth-tested); 0 = legacy ray-traced BLAS (iris invisible)" );
 idCVar rt_eye_depthPush(        "rt_eye_depthPush",        "0.2", CVAR_RENDERER | CVAR_FLOAT,
                                 "Doom units to push coplanar iris quads toward the camera so they win the depth test (rt_eye_worldRaster only)" );
-idCVar rt_flare_opacity(        "rt_flare_opacity",        "0.15", CVAR_RENDERER | CVAR_FLOAT,
-                                "opacity multiplier (0 = off, 0.15 = default, 1 = full) for deform flare and sprite flare effects" );
 idCVar rt_pbr_enable(           "rt_pbr_enable",           "1",    CVAR_RENDERER | CVAR_BOOL,
                                 "1 = assign per-material PBR roughness/metallic via RgMeshPrimitivePBREXT (loads pbr/pbr_materials.cfg + heuristics); 0 = legacy roughness 1.0" );
 idCVar rt_pbr_roughnessScale(   "rt_pbr_roughnessScale",   "1.0",  CVAR_RENDERER | CVAR_FLOAT,

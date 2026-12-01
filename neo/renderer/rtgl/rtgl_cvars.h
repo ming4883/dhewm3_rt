@@ -36,6 +36,7 @@ extern idCVar rt_dbg_resetHistory;    // DIAG: set RgDrawFrameInfo.resetHistory 
 extern idCVar rt_dbg_disableRTGeom;   // DIAG: set RgDrawFrameInfo.disableRayTracedGeometry (kill BLAS/RT geometry)
 extern idCVar rt_dbg_forceSkyColor;   // DIAG: force RG_SKY_TYPE_COLOR + magenta skyColorDefault (verify grey board == ray-miss background)
 extern idCVar rt_decal_mode;         // multiply-blend decals: 0 legacy, 1 baked-alpha cutout, 2 skip, 3 DECAL overlay
+extern idCVar rt_decal_multiply;     // 1 = dedicated gl_dst_color,gl_zero multiply-blend WORLD pipeline for `blend filter` decals (default); 0 = baked-alpha A/B
 extern idCVar rt_emissive_enable;      // 1 = enable mesh light emission from blend-add surfaces (default 1, 2026-11-14 restored)
 extern idCVar rt_emissive_mult;        // multiplier on surface emission when enabled (default 0.1)
 extern idCVar rt_spectrum_mode;        // invisible-ink spectrum surface gate: 0 always show / 1 faithful (default) / 2 always hide
@@ -49,7 +50,6 @@ extern idCVar rt_ui_worldGuisMode;   // 1 = WORLD raster (depth-tested vs scene)
 extern idCVar rt_ui_worldGuisDepthBias; // pull GUI slightly toward camera to win depth test on coplanar wall
 extern idCVar rt_eye_worldRaster;    // 1 = route eyeball/iris materials through WORLD raster (alpha-tested, depth-tested) instead of ray-traced BLAS
 extern idCVar rt_eye_depthPush;      // Doom-unit camera-ward push for coplanar iris quads (rt_eye_worldRaster only)
-extern idCVar rt_flare_opacity;      // opacity scale (0..1) for light flare / glare additive surfaces (default 0.15)
 extern idCVar rt_pbr_enable;         // 1 = assign per-material PBR roughness/metallic from pbr_materials.cfg + heuristics
 extern idCVar rt_pbr_roughnessScale; // global multiplier on per-material PBR roughness (default 1.0)
 extern idCVar rt_pbr_metallicScale;  // global multiplier on per-material PBR metallic (default 1.0)

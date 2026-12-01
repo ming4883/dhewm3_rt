@@ -394,6 +394,20 @@ static bool RTGL_IsEyeRasterMaterial( const idMaterial *mat ) {
            RTGL_DecalBlendType( mat ) == 1;
 }
 
+// A `blend filter` (gl_dst_color,gl_zero) multiply decal that should use the
+// dedicated multiply-blend WORLD-raster pipeline instead of a baked-alpha
+// cutout. Active only for the default rt_decal_mode 1 (0 legacy / 2 skip / 3
+// DECAL overlay keep their own paths). Eyeball iris materials also carry
+// bt==1 but are handled by RTGL_IsEyeRasterMaterial and must NOT be rerouted;
+// heat haze / spectrum are bt==0. Shared by the classifier and the texture
+// bake so both always agree on the EXACT same set of surfaces.
+static bool RTGL_UseMultiplyDecal( const idMaterial *mat ) {
+    return mat && rt_decal_multiply.GetBool() &&
+           rt_decal_mode.GetInteger() == 1 &&
+           RTGL_DecalBlendType( mat ) == 1 &&
+           !RTGL_IsEyeRasterMaterial( mat );
+}
+
 // Gate the bake on rt_decal_mode:
 //   bakeMode 1 = white-transparent, preserve RGB (eyeball iris alpha-cutout)
 //   bakeMode 2 = black-transparent, invert RGB + alpha = maxRGB (splat decals)
@@ -409,7 +423,13 @@ static int RTGL_DecalBakeMode( const idMaterial *mat ) {
     int dm = rt_decal_mode.GetInteger();
     if ( dm != 1 && dm != 3 ) { return 0; }
     int bt = RTGL_DecalBlendType( mat );
-    if ( bt == 1 ) { return 5; }
+    if ( bt == 1 ) {
+        // The dedicated multiply-blend pipeline consumes the RAW texture
+        // (white = identity/transparent, dark = darken). A baked coverage
+        // alpha would destroy the color multiplier, so skip the bake entirely.
+        if ( RTGL_UseMultiplyDecal( mat ) ) { return 0; }
+        return 5;
+    }
     return bt;
 }
 
@@ -800,28 +820,23 @@ void RTGL_ClassifyMaterial( const idMaterial *mat,
     // Spectrum ("invisible ink") surfaces (2026-11-29 additive-blend fix).
     // In Doom 3's ARB2 renderer a `translucent` + `blend diffusemap` material
     // is drawn into translucentInteractions with additive GL_ONE,GL_ONE, so a
-    // 24-bit texture with a black background (textures/hell/pentastic1,
-    // textures/decals/symbol_letters_31d) contributes ONLY its bright pixels
+    // 24-bit texture with a black background contributes ONLY its bright pixels
     // and the black stays transparent -- the pentagram / runes glow over the
     // scene. `blend diffusemap` does NOT set drawStateBits (Material.cpp:850
     // only sets lighting=SL_DIFFUSE), so these stages miss the
     // `dst == GLS_DSTBLEND_ONE` additive branch below. RTGL1's
-    // ToPipelineState() selects PipelineStateFlagBits::ADDITIVE only when
-    // TRANSLUCENT is set AND emissive > FLT_EPSILON; with emissive == 0 it
-    // falls back to SRC_ALPHA/ONE_MINUS_SRC_ALPHA and, because these TGAs have
-    // no alpha channel (a == 255), the black texels overwrite the lit scene as
-    // an OPAQUE DARK RECTANGLE instead of adding light (the dark panel behind
-    // the pentagram in the mc_underground cutscene).
-    // Give spectrum surfaces the same tiny epsilon emissive used for flares /
-    // sprites: just enough (> FLT_EPSILON) to select the ADDITIVE pipeline,
-    // while writing a negligible outScreenEmission so bloom does not blow out.
+    // ToPipelineState() derives its old ADDITIVE state from emissive>eps, which
+    // meant a fragile `1e-4f` epsilon here. Request the explicit true
+    // GL_ONE,GL_ONE pipeline instead: no fake emission, black = transparent.
     // Visibility is controlled independently by rt_spectrum_mode's faithful
     // gate in RTGL_SubmitSurf; this branch only fixes the BLEND MODE.
+    // rt_spectrum_additive 0 keeps the legacy alpha-blend A/B behaviour.
     if ( mat && mat->Spectrum() != 0 && mat->Coverage() == MC_TRANSLUCENT &&
          rt_spectrum_additive.GetBool() ) {
         *outFlags = RG_MESH_PRIMITIVE_TRANSLUCENT |
+                    RG_MESH_PRIMITIVE_ADDITIVE_ONE_ONE |
                     RG_MESH_PRIMITIVE_NO_SHADOW;
-        *outEmissive = 1e-4f;
+        *outEmissive = 0.0f;
         return;
     }
 
@@ -863,22 +878,21 @@ void RTGL_ClassifyMaterial( const idMaterial *mat,
             }
             int src = stage->drawStateBits & GLS_SRCBLEND_BITS;
             int dst = stage->drawStateBits & GLS_DSTBLEND_BITS;
-            // Only "blend add" (dst=ONE) is genuine emissive glow / additive blend.
-            // Pure ambient/translucent additive effects (flares, sprites, additive
-            // smoke/beam particles, which have no diffuse/bump interaction stages)
-            // always go through RTGL1's WORLD rasterizer. RTGL1's ToPipelineState()
-            // only selects PipelineStateFlagBits::ADDITIVE (SRC_ALPHA, ONE) when
-            // TRANSLUCENT is set AND emissive > FLT_EPSILON; with emissive == 0 it
-            // falls back to ordinary alpha blend and draws black-background /
-            // alpha=1 flare & smoke textures as opaque blocks. Give pure additive
-            // effects a tiny positive emissive (1e-4f > FLT_EPSILON) so they use
-            // the additive raster pipeline without triggering bloom blowout.
+            // Only a genuine `blend add` stage (dst=ONE) is an additive blend.
+            // Pure ambient/translucent additive effects (flares, sprites,
+            // additive smoke/beam particles, drop2/droppuddle) have no
+            // diffuse/bump interaction stages and are drawn through RTGL1's
+            // WORLD rasterizer with the real GL_ONE,GL_ONE blend. Request it
+            // explicitly via RG_MESH_PRIMITIVE_ADDITIVE_ONE_ONE instead of the
+            // old fragile `emissive = 1e-4f` epsilon (which selected RTGL1's
+            // SRC_ALPHA,ONE pipeline and applied the particle fade TWICE: once
+            // in vertex RGB, once via SRC_ALPHA). With a true ONE,ONE blend,
+            // black texels add nothing (transparent) and the per-vertex color
+            // (particle fade) modulates the additive result exactly once.
+            // emissive stays 0 -> no fake surface emission / bloom blowout.
             // Ignore non-2D cubemap reflection stages (e.g. `env/bland` on
-            // security/gog, hazmat/visor) and alpha-tested cutouts (`security/gog`
-            // stage 0 has `blend add` + `alphaTest 0.5` for the dark goggle frame)
-            // when deciding whether to force the WORLD raster ADDITIVE pipeline:
-            // RTGL1's ToPipelineState() gives ADDITIVE precedence over ALPHA_TESTED,
-            // which would skip alphaTest discard in RsWorld.inl.
+            // security/gog, hazmat/visor) and alpha-tested cutouts
+            // (`security/gog` stage 0 has `blend add` + `alphaTest 0.5`).
             const bool is2DStage = ( stage->texture.image != NULL &&
                                      stage->texture.image->type == TT_2D );
             if ( is2DStage && dst == GLS_DSTBLEND_ONE && src != GLS_SRCBLEND_ZERO &&
@@ -889,13 +903,9 @@ void RTGL_ClassifyMaterial( const idMaterial *mat,
                     ( !mat->ReceivesLighting() );
                 if ( isPureEffect ) {
                     flags |= RG_MESH_PRIMITIVE_TRANSLUCENT;
+                    flags |= RG_MESH_PRIMITIVE_ADDITIVE_ONE_ONE;
                     flags |= RG_MESH_PRIMITIVE_NO_SHADOW;
-                    // Pure additive effects (flares, sprites, smoke) only need a tiny
-                    // epsilon emissive to select PipelineStateFlagBits::ADDITIVE in
-                    // RTGL1's rasterizer. Giving them full surface emissive (rt_emissive_mult)
-                    // writes huge values to outScreenEmission and blows them out into
-                    // opaque white blocks via bloom / tonemapping.
-                    emissive = 1e-4f;
+                    emissive = 0.0f;
                 } else {
                     if ( rt_emissive_enable.GetBool() ) {
                         emissive = 1.0f * rt_emissive_mult.GetFloat();
@@ -914,6 +924,9 @@ void RTGL_ClassifyMaterial( const idMaterial *mat,
         }
     }
 
+    // NOTE: with rt_decal_multiply on (default), `blend filter` (bt==1) decals
+    // take the dedicated DST_COLOR/ZERO multiply-blend branch below instead of
+    // the baked-alpha path; classifier and bake both use RTGL_UseMultiplyDecal.
     // Decal overlays (Solution 1): route multiply-blend decals (skid, stain,
     // scorch, blood splat, scientist/zombie hair cards) to the WORLD raster
     // channel (RG_MESH_PRIMITIVE_TRANSLUCENT | RG_MESH_PRIMITIVE_NO_SHADOW,
@@ -925,6 +938,7 @@ void RTGL_ClassifyMaterial( const idMaterial *mat,
     if ( RTGL_IsDecal( mat ) ) {
         int dm = rt_decal_mode.GetInteger();
         int bt = RTGL_DecalBlendType( mat );
+        const bool useMultiply = RTGL_UseMultiplyDecal( mat );
         if ( dm != 0 ) {
             emissive = 0.0f;                        // decals never glow
             flags |= RG_MESH_PRIMITIVE_NO_SHADOW;
@@ -937,6 +951,17 @@ void RTGL_ClassifyMaterial( const idMaterial *mat,
                 // receive full path-traced direct/indirect lighting and shadows.
                 flags &= ~RG_MESH_PRIMITIVE_TRANSLUCENT;
                 flags |= RG_MESH_PRIMITIVE_ALPHA_TESTED;
+            } else if ( useMultiply ) {
+                // Dedicated multiply-blend pipeline for `blend filter`
+                // (gl_dst_color,gl_zero) decals. Use the RAW texture (no baked
+                // alpha) and a true DST_COLOR/ZERO blend in RTGL1's WORLD
+                // rasterizer: white = transparent/identity, dark = darken, and
+                // the floor's grate / normal / lighting are always preserved.
+                flags &= ~RG_MESH_PRIMITIVE_ALPHA_TESTED;
+                flags &= ~RG_MESH_PRIMITIVE_ADDITIVE_ONE_ONE;
+                flags &= ~RG_MESH_PRIMITIVE_DECAL;
+                flags |= RG_MESH_PRIMITIVE_TRANSLUCENT;
+                flags |= RG_MESH_PRIMITIVE_MULTIPLY_BLEND;
             } else {
                 // Multiply darkening decals (bt == 1 or 2: skid, stain, scorch,
                 // blood splat, hair cards): route to WORLD raster alpha blend so

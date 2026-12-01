@@ -75,6 +75,8 @@ static void RTGL_FormatPrimFlags( RgMeshPrimitiveFlags f, char *out, int outSize
         { RG_MESH_PRIMITIVE_EXPORT_INVERT_NORMALS,  "INVERT_NRM" },
         { RG_MESH_PRIMITIVE_NO_SHADOW,              "NO_SHADOW" },
         { RG_MESH_PRIMITIVE_NO_MOTION_VECTORS,      "NO_MOTION" },
+        { RG_MESH_PRIMITIVE_ADDITIVE_ONE_ONE,       "ONE_ONE" },
+        { RG_MESH_PRIMITIVE_MULTIPLY_BLEND,         "MULTIPLY" },
     };
     if ( outSize <= 0 ) { return; }
     out[0] = 0;
@@ -340,6 +342,12 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
         g_rtglStats.skippedSurfs++;
         return;
     }
+    // --- P3 material classification (needed early: the effect/vertex-color
+    //     path below consults primFlags for the true ONE,ONE additive flag) ---
+    RgMeshPrimitiveFlags primFlags = 0;
+    float emissive = 0.0f;
+    RTGL_ClassifyMaterial( surf->material, &primFlags, &emissive );
+
     const srfTriangles_t *tri = surf->geo;
     if ( tri->numVerts <= 0 || tri->numIndexes <= 0 || !tri->verts || !tri->indexes ) {
         g_rtglStats.skippedSurfs++; g_rtglStats.skippedNoVerts++; return;
@@ -565,23 +573,29 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
         if ( isLitDecalCutout ) {
             ca = 1.0f; // Keep alpha=1.0 so RtAlphaTest.rahit uses baked texel alpha
         }
-        // Scale light flare / glare additive surfaces by rt_flare_opacity so
-        // RTGL1's post-raster auto-exposure does not blow them out into opaque
-        // white polygons. RTGL1's ADDITIVE pipeline blends as SRC_ALPHA, ONE,
-        // so scaling `ca` directly controls the additive opacity.
-        const bool isFlareSurf =
-            ( surf->material->Deform() == DFRM_FLARE ) ||
-            ( texStage->texture.image &&
-              idStr::Icmp( texStage->texture.image->imgName.c_str(), "_quadratic" ) == 0 ) ||
-            ( idStr::FindText( surf->material->GetName(), "flare", false ) >= 0 );
-        if ( isFlareSurf ) {
-            float flareOp = rt_flare_opacity.GetFloat();
-            if ( flareOp < 0.0f ) { flareOp = 0.0f; } else if ( flareOp > 1.0f ) { flareOp = 1.0f; }
-            ca *= flareOp;
+        // True GL_ONE,GL_ONE additive surfaces (blend add particles / flares):
+        // alpha is NOT a blend factor, so the per-vertex color carries the
+        // entire effect strength (particle fade-in/out, flare view-angle
+        // attenuation, entity tint) and MUST be uploaded. These materials all
+        // declare `vertexcolor` (-> SVC_MODULATE already); this guard also
+        // covers any blend-add effect that omitted the keyword. Spectrum
+        // ("invisible ink") surfaces are static world geometry without
+        // meaningful vertex colors, so leave their mode as declared.
+        // NOTE: no `ca` opacity scaling here anymore. Under a true ONE,ONE
+        // blend `ca` (packed stage alpha) only drives outColor.a, which is NOT
+        // used for the RGB blend -- scaling it was a no-op hack. The old
+        // rt_flare_opacity attenuation is removed; vertex color is now the
+        // sole, correct strength control.
+        if ( ( primFlags & RG_MESH_PRIMITIVE_ADDITIVE_ONE_ONE ) &&
+             vcMode == SVC_IGNORE &&
+             surf->material->Spectrum() == 0 ) {
+            vcMode = SVC_MODULATE;
         }
-        // Attenuate oversized ambient dust / smoke clouds (`textures/particles/dust`)
-        // so RTGL1's post-raster auto-exposure (`outColor *= avgLuminance`) does not
-        // over-brighten them into thick grey sheets in dark corridors.
+        // Attenuate oversized ambient dust clouds (`textures/particles/dust`,
+        // a `blend blend` ALPHA-BLENDED material, NOT a ONE,ONE additive
+        // surface) so RTGL1's auto-exposure does not turn them into thick grey
+        // sheets. Kept: it applies to the alpha-blend pipeline where SRC_ALPHA
+        // (and therefore `ca`) still matters -- out of scope for the ONE,ONE fix.
         if ( idStr::Icmp( surf->material->GetName(), "textures/particles/dust" ) == 0 ) {
             ca *= 0.20f;
         }
@@ -665,9 +679,8 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
     }
 
     // --- P3 material classification + primary albedo ---
-    RgMeshPrimitiveFlags primFlags = 0;
-    float emissive = 0.0f;
-    RTGL_ClassifyMaterial( surf->material, &primFlags, &emissive );
+    // (RTGL_ClassifyMaterial now runs at the top of RTGL_SubmitSurf so the
+    //  effect/vertex-color path above can consult primFlags / emissive.)
     // P2 fix (2026-11-14): use SMOOTH per-vertex normals from idDrawVert.
     // RTGL1 defaults to GENERATE_NORMALS (overwrites uploaded vertex normals
     // with face normals in CmVertexPreprocess), and FORCE_EXACT_NORMALS makes
@@ -780,11 +793,55 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
     if ( s_dumpSurfsThisFrame ) {
         char flagStr[256];
         RTGL_FormatPrimFlags( primFlags, flagStr, sizeof( flagStr ) );
+
+        // DIAG (2026-12-01, liquid-drops opacity): a true GL_ONE,GL_ONE blend
+        // is now selected by the explicit RG_MESH_PRIMITIVE_ADDITIVE_ONE_ONE
+        // flag (not by an emissive epsilon). Log the decisive values: emissive
+        // should be 0 for these surfaces, the packed color's decoded alpha
+        // (bits 24..31) is informational only (alpha is NOT a blend factor for
+        // ONE,ONE), and the per-vertex RGB fade is what actually drives the
+        // additive strength. Also log the predicted pipeline:
+        //   ONE_ONE flag -> ADDITIVE_ONE_ONE (ONE, ONE)
+        //   emissive>eps -> ADDITIVE        (SRC_ALPHA, ONE)  [legacy/GUI]
+        //   else         -> BLEND / OPAQUE
+        const float primAlpha = float( ( (uint32_t)prim.color >> 24 ) & 255u ) / 255.0f;
+        const bool  isTranslucent = ( primFlags & RG_MESH_PRIMITIVE_TRANSLUCENT ) != 0 ||
+                                    ( primAlpha < 0.98f );
+        const bool  isMultiply  = ( primFlags & RG_MESH_PRIMITIVE_MULTIPLY_BLEND ) != 0;
+        const bool  isOneOne = ( primFlags & RG_MESH_PRIMITIVE_ADDITIVE_ONE_ONE ) != 0;
+        const bool  isAdditive = isTranslucent && ( emissive > 1.0e-7f ) && !isOneOne && !isMultiply;
+        const char *blendPred  = isMultiply ? "MULTIPLY(DST_COLOR,ZERO)"
+                               : ( isOneOne  ? "ADDITIVE_ONE_ONE(ONE,ONE)"
+                               : ( isAdditive   ? "ADDITIVE(SRC_ALPHA,ONE)"
+                               : ( isTranslucent ? "BLEND(SRC_ALPHA,INV_SRC_ALPHA)"
+                                                 : "OPAQUE" ) ) );
+        int vAlphaMin = 255, vAlphaMax = 0;
+        int vRGBMin = 255, vRGBMax = 0;
+        if ( isEffectSurf && vcMode != SVC_IGNORE && nv > 0 ) {
+            for ( int i = 0; i < nv; i++ ) {
+                const uint32_t c = (uint32_t)s_verts[i].color;
+                const int a = (int)( ( c >> 24 ) & 255u );
+                // packed32 = A<<24 | B<<16 | G<<8 | R ; use peak RGB channel as
+                // a compact proxy for the particle fade encoded in vertex color.
+                const int r = (int)( c & 255u ), g = (int)( ( c >> 8 ) & 255u ), b = (int)( ( c >> 16 ) & 255u );
+                const int mx = r > g ? ( r > b ? r : b ) : ( g > b ? g : b );
+                if ( a < vAlphaMin ) { vAlphaMin = a; }
+                if ( a > vAlphaMax ) { vAlphaMax = a; }
+                if ( mx < vRGBMin ) { vRGBMin = mx; }
+                if ( mx > vRGBMax ) { vRGBMax = mx; }
+            }
+        }
         common->Printf( "[RTGL_SURF_UPLOAD] #%03d mat='%s' matPtr=0x%p sort=%.1f deform=%d "
-                        "tex='%s' flags=0x%x [%s] objID=0x%llx -> uploaded\n",
+                        "tex='%s' flags=0x%x [%s] emissive=%.6f primColor=0x%08x primAlpha=%.3f "
+                        "blend=%s effect=%d oneOne=%d multiply=%d isOneOneAdd=%d stageCA=%.3f vcMode=%d "
+                        "vAlpha=[%d..%d] vRGB=[%d..%d] objID=0x%llx -> uploaded\n",
                         ordinal, surf->material->GetName(), (void*)surf->material, sort,
                         (int)surf->material->Deform(),
                         texName ? texName : "<none>", (int)primFlags, flagStr,
+                        emissive, (uint32_t)prim.color, primAlpha,
+                        blendPred, isEffectSurf ? 1 : 0, isOneOne ? 1 : 0, isMultiply ? 1 : 0, isOneOneAdd ? 1 : 0,
+                        isEffectSurf ? float( ( (uint32_t)stageColorPacked >> 24 ) & 255u ) / 255.0f : 1.0f,
+                        (int)vcMode, vAlphaMin, vAlphaMax, vRGBMin, vRGBMax,
                         (unsigned long long)mesh.uniqueObjectID );
     }
 
