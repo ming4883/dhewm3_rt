@@ -349,7 +349,7 @@ void RTGL_BuildIlluminationParams( RgDrawFrameIlluminationParams *illum ) {
     illum->cellWorldSize = 1.0f;
     illum->directDiffuseSensitivityToChange = rt_gi_sensitivity.GetFloat();
     illum->indirectDiffuseSensitivityToChange = 0.2f;
-    illum->specularSensitivityToChange = 0.5f;
+    illum->specularSensitivityToChange = rt_gi_specularSensitivity.GetFloat();
     illum->polygonalLightSpotlightFactor = 2.0f;
     illum->lightUniqueIdIgnoreFirstPersonViewerShadows = NULL;
 }

@@ -237,6 +237,17 @@ idCVar rt_bounce_maxShadows(   "rt_bounce_maxShadows",   "2", CVAR_RENDERER | CV
                                "maxBounceShadows (shadow rays per bounce)" );
 idCVar rt_gi_sensitivity(      "rt_gi_sensitivity",      "0.5", CVAR_RENDERER | CVAR_FLOAT,
                                "directDiffuseSensitivityToChange" );
+// Specular gradient sensitivity (feeds RtGradients.rgen gradDIS[2] ->
+// antilagAlpha_Spec -> specular temporal history rejection). The residual
+// "swimming" after the deterministic light-grid fix is a specular-only,
+// high-frequency artifact: the raw 1-spp specular luminance gradient keeps
+// flushing specular history (CmSVGFTemporalAccumulation.comp uses its own
+// aggressive pow(1-antilag,5), separate from the relaxed diffuse antilag).
+// Setting this to 0 disables that flush and lets specular accumulate => stable.
+// Confirmed by the user with the ImGui "Sensitivity to change: Specular" slider.
+// 0 = stable (default); 0.5 = previous behavior (A/B via console or slider).
+idCVar rt_gi_specularSensitivity( "rt_gi_specularSensitivity", "0.1", CVAR_RENDERER | CVAR_FLOAT,
+                               "specularSensitivityToChange (gradientMultSpecular): 0 = stable specular (no antilag history flush, default); 0.5 = legacy" );
 
 // P7 volumetric fog. RTGL1 has full volumetric support; the app previously
 // relied on library defaults (enable=true, ambient-only, no selected light).

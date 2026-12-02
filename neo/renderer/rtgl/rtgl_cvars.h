@@ -88,6 +88,7 @@ extern idCVar rt_sky_lightScale;        // live skyLightScale
 extern idCVar rt_bounce_enableSecond;   // enableSecondBounceForIndirect
 extern idCVar rt_bounce_maxShadows;     // maxBounceShadows (shadow rays)
 extern idCVar rt_gi_sensitivity;        // directDiffuseSensitivityToChange
+extern idCVar rt_gi_specularSensitivity; // specularSensitivityToChange (0 = stable specular, no antilag history flush)
 
 // P7 volumetric fog (non-ARCHIVE on purpose)
 extern idCVar rt_volume_enable;          // 0 = none, 1 = volumetric, 2 = simple depth-based fog
