@@ -51,6 +51,15 @@ static idList<idStr>  s_provided;       // names already handed to rgProvideOrig
 static idList<idStr*> s_derivedNames;   // stable storage for baked-texture keys
 static bool           s_regInit = false;
 
+// Alpha-mask probe cache for RTGL_FilterTextureHasRealAlpha(): keyed by the
+// `blend filter` stage's texture name so each distinct texture is decoded once
+// per session. Cleared in RTGL_MaterialShutdown().
+struct RTGL_AlphaProbe_t {
+    idStr name;
+    bool  hasRealAlpha;
+};
+static idList<RTGL_AlphaProbe_t> s_alphaProbes;
+
 void RTGL_MaterialBeginFrame( void ) {
     // Nothing per-frame yet: original textures are persistent until shutdown.
     // Kept as a hook for animated/dynamic image re-upload in a later pass.
@@ -67,6 +76,7 @@ void RTGL_MaterialShutdown( void ) {
     }
     s_derivedNames.Clear();
     s_provided.Clear();
+    s_alphaProbes.Clear();
     s_regInit = false;
 }
 
@@ -394,18 +404,92 @@ static bool RTGL_IsEyeRasterMaterial( const idMaterial *mat ) {
            RTGL_DecalBlendType( mat ) == 1;
 }
 
+// The dedicated multiply-blend pipeline is ONLY correct for `blend filter`
+// (gl_dst_color,gl_zero) materials whose "transparency" is encoded in RGB
+// (white = identity), i.e. 24-bit TGAs with NO alpha channel. Doom 3's
+// LoadTGA writes alpha=255 for 24-bit images (Image_files.cpp:640) but reads
+// the real alpha byte for 32-bit images (:678). Some `blend filter` materials
+// -- notably NPC goggles/visors (models/monsters/zsecurity/zsgogs2) and a few
+// wall shadow decals (textures/base_wall/sopanel21_shadow) -- are 32-bit RGBA
+// with a genuine varying alpha mask that defines the lens/shape outline. For
+// those, the multiply path is wrong twice: it uploads the RAW texture (no
+// coverage bake) and blends with DST_COLOR,ZERO + alpha ZERO/ONE (ignores the
+// source alpha), so the alpha=0 border paints as a solid dark quad over the
+// eyes. Detect a meaningful non-opaque alpha population and route those back
+// to the classic baked-alpha (bakeMode 5) TRANSLUCENT path instead.
+static bool RTGL_FilterTextureHasRealAlpha( const idMaterial *mat ) {
+    if ( !mat ) { return false; }
+    // Locate the `blend filter` stage (same bits RTGL_DecalBlendType used to
+    // classify bt==1) and take its 2D source texture.
+    const idImage *img = NULL;
+    for ( int i = 0; i < mat->GetNumStages(); i++ ) {
+        const shaderStage_t *stage = mat->GetStage( i );
+        if ( !stage ) { continue; }
+        int src = stage->drawStateBits & GLS_SRCBLEND_BITS;
+        int dst = stage->drawStateBits & GLS_DSTBLEND_BITS;
+        if ( src == GLS_SRCBLEND_DST_COLOR && dst == GLS_DSTBLEND_ZERO ) {
+            if ( stage->texture.image && stage->texture.image->type == TT_2D ) {
+                img = stage->texture.image;
+            }
+            break;
+        }
+    }
+    if ( !img || img->imgName.Length() <= 0 || img->imgName[0] == '_' ) { return false; }
+    const char *name = img->imgName.c_str();
+    // Image programs (makealpha(...)/heightmap(...)/addnormals(...)) synthesize
+    // their alpha from RGB, and Doom 3's gl_dst_color,gl_zero blend ignores
+    // alpha anyway, so treat them as RGB-only multiply decals.
+    for ( const char *p = name; *p; p++ ) {
+        if ( *p == '(' ) { return false; }
+    }
+
+    // Cached? (classification runs per surface, per frame -- decode once).
+    for ( int i = 0; i < s_alphaProbes.Num(); i++ ) {
+        if ( s_alphaProbes[i].name == name ) {
+            return s_alphaProbes[i].hasRealAlpha;
+        }
+    }
+
+    byte *pic = NULL;
+    int w = 0, h = 0;
+    ID_TIME_T ts = 0;
+    textureDepth_t depth = TD_DEFAULT;
+    R_LoadImageProgram( name, &pic, &w, &h, &ts, &depth );
+    bool hasRealAlpha = false;
+    if ( pic && w > 0 && h > 0 ) {
+        const int n = w * h;
+        int nonOpaque = 0;
+        for ( int i = 0; i < n; i++ ) {
+            if ( pic[i * 4 + 3] < 250 ) { nonOpaque++; }
+        }
+        // >= 1% of texels meaningfully below opaque -> a genuine alpha mask.
+        // Calibration: 24-bit decals (skid/stainwall/mcu_slimestain/scorch)
+        // = 0%; zsgogs2 = 100%, sopanel21_shadow = 66%. Clean separation.
+        hasRealAlpha = ( (float)nonOpaque / (float)n >= 0.01f );
+        R_StaticFree( pic );
+    }
+    RTGL_AlphaProbe_t entry;
+    entry.name = name;
+    entry.hasRealAlpha = hasRealAlpha;
+    s_alphaProbes.Append( entry );
+    return hasRealAlpha;
+}
+
 // A `blend filter` (gl_dst_color,gl_zero) multiply decal that should use the
 // dedicated multiply-blend WORLD-raster pipeline instead of a baked-alpha
 // cutout. Active only for the default rt_decal_mode 1 (0 legacy / 2 skip / 3
 // DECAL overlay keep their own paths). Eyeball iris materials also carry
 // bt==1 but are handled by RTGL_IsEyeRasterMaterial and must NOT be rerouted;
-// heat haze / spectrum are bt==0. Shared by the classifier and the texture
-// bake so both always agree on the EXACT same set of surfaces.
+// heat haze / spectrum are bt==0; 32-bit alpha-masked filter materials
+// (goggles/visors/shadow decals) are excluded by RTGL_FilterTextureHasRealAlpha.
+// Shared by the classifier and the texture bake so both always agree on the
+// EXACT same set of surfaces.
 static bool RTGL_UseMultiplyDecal( const idMaterial *mat ) {
     return mat && rt_decal_multiply.GetBool() &&
            rt_decal_mode.GetInteger() == 1 &&
            RTGL_DecalBlendType( mat ) == 1 &&
-           !RTGL_IsEyeRasterMaterial( mat );
+           !RTGL_IsEyeRasterMaterial( mat ) &&
+           !RTGL_FilterTextureHasRealAlpha( mat );
 }
 
 // Gate the bake on rt_decal_mode:
