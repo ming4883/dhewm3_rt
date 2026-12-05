@@ -166,6 +166,43 @@ idCVar rt_refr_index(          "rt_refr_index",          "1.06", CVAR_RENDERER |
                                "index of refraction for heat haze air distortion (1.0 = vacuum, 1.06 = subtle hot air wobble)" );
 idCVar rt_refr_depth(          "rt_refr_depth",          "2", CVAR_RENDERER | CVAR_INTEGER,
                                "maximum ray-tracing reflection/refraction bounce depth" );
+// SS_SUBVIEW (sort=-3) mirror quads were silently dropped by RTGL_SubmitSurf
+// (sort < 0), so washroom/mirror etc. never reached RTGL1. RTGL1 already has
+// a full mirror pipeline (RG_MESH_PRIMITIVE_MIRROR -> GEOM_INST_FLAG_REFLECT
+// -> raygen reflect loop), so upload them as reflective geometry instead.
+// A/B switch: 0 restores the old drop. Requires rt_refr_enable=1 / rt_refr_depth>0.
+idCVar rt_mirror_enable(       "rt_mirror_enable",       "1", CVAR_RENDERER | CVAR_BOOL,
+                               "1 = upload SS_SUBVIEW mirror surfaces as ray-traced MIRROR primitives (default); 0 = drop them" );
+// Grime strength for the mirror albedo (bakeMode 7). The mirror's own
+// `washroom/mirror.tga` is a bright cream/orange grime map; with metallic=1 it
+// becomes F0 and paints an opaque layer over the reflection. bakeMode 7 lerps
+// texels toward white by this factor: 0 = clean mirror (no texture / white F0),
+// 1 = full grime (current tint). LIVE at runtime: the quantized value is part
+// of the derived texture name, and dhewm3 re-uploads all geometry as dynamic
+// every frame with pTextureName re-resolved, so changing this cvar rebinds the
+// mirror the same frame (no map reload / vid_restart / game restart needed).
+// Default 0.2 = faint grime.
+idCVar rt_mirror_grime(        "rt_mirror_grime",        "0.2", CVAR_RENDERER | CVAR_FLOAT,
+                               "mirror grime strength 0..1 (0 = clean white mirror, 1 = full grime texture; LIVE, no restart)" );
+// Reflection culling (2026-12-05). RTGL1 traces reflection rays through the
+// SAME BLAS the primary camera uses. Doom 3 builds that BLAS from the primary
+// view's frustum/PVS-culled drawSurfs, so geometry visible only IN the mirror
+// is absent and the reflected contents change as the camera moves. The engine
+// already emits a mirror subview RC_DRAW_VIEW (R_MirrorRender ->
+// R_MirrorViewBySurface -> R_RenderView) whose drawSurfs are culled with the
+// REFLECTED camera. Upload that set too (dedup by srfTriangles_t pointer) so
+// the BLAS is the union of primary + mirror geometry. 0 restores the old
+// primary-only behaviour for A/B. Camera/light always come from the primary
+// view, so the second view can never leak a reflected camera into RTGL1.
+idCVar rt_mirror_subviewGeom( "rt_mirror_subviewGeom", "1", CVAR_RENDERER | CVAR_BOOL,
+                               "1 = add mirror subview drawSurfs to the BLAS so reflections are culled correctly (default); 0 = primary-view-only A/B" );
+// The mirror subview (renderView.viewID = 0) intentionally re-enables the
+// player's 3rd-person body so it can be seen IN the reflection. Once those
+// surfaces share the BLAS with the primary view, the body also intersects the
+// camera and blocks primary rays. RTGL1's FIRST_PERSON_VIEWER mask excludes a
+// mesh from primary rays but keeps it in the reflection cull mask. 0 = A/B.
+idCVar rt_mirror_playerViewer( "rt_mirror_playerViewer", "1", CVAR_RENDERER | CVAR_BOOL,
+                               "1 = keep the 3rd-person player body visible only in reflections (default); 0 = A/B" );
 idCVar rt_refr_waveSpeed(      "rt_refr_waveSpeed",      "0.15", CVAR_RENDERER | CVAR_FLOAT,
                                "dynamic wave animation speed for heat haze and fluid surfaces" );
 idCVar rt_refr_waveStrength(   "rt_refr_waveStrength",   "1.5", CVAR_RENDERER | CVAR_FLOAT,
@@ -268,7 +305,7 @@ idCVar rt_volumetric_select(   "rt_volumetric_select",   "0",    CVAR_RENDERER |
                                "1 = tag the portal-visible viewLight with the largest on-screen area as the volumetric light" );
 idCVar rt_volume_emissive(     "rt_volume_emissive",     "1",    CVAR_RENDERER | CVAR_BOOL,
                                "1 = inject all static emissive surfaces into the volumetric fog (uses RTGL1 ILLUMINATION_VOLUME)" );
-idCVar rt_volume_emissive_mult("rt_volume_emissive_mult", "10",  CVAR_RENDERER | CVAR_FLOAT,
+idCVar rt_volume_emissive_mult("rt_volume_emissive_mult", "1",  CVAR_RENDERER | CVAR_FLOAT,
                                "intensity of the emissive-surface contribution to volumetric fog (independent of rt_volume_lightMult)" );
 // All-light volumetric fog (P1): gate + independent injection intensity.
 idCVar rt_volume_allLights(    "rt_volume_allLights",    "1",   CVAR_RENDERER | CVAR_BOOL,

@@ -25,6 +25,10 @@ extern idCVar rt_dbg_lightViz; // 0 off, 1 solid sphere, 2 wireframe (A: in-scen
 extern idCVar rt_refr_enable;
 extern idCVar rt_refr_index;
 extern idCVar rt_refr_depth;
+extern idCVar rt_mirror_enable;   // 1 = upload SS_SUBVIEW mirror quads as RTGL1 MIRROR primitives (A/B switch)
+extern idCVar rt_mirror_grime;    // 0 = clean white mirror, 1 = full grime TGA (LIVE, no restart needed)
+extern idCVar rt_mirror_subviewGeom; // 1 = also upload mirror subview drawSurfs into the BLAS (correct reflection culling)
+extern idCVar rt_mirror_playerViewer; // 1 = tag the 3rd-person player body as FIRST_PERSON_VIEWER (invisible to primary rays, visible in reflections)
 extern idCVar rt_refr_waveSpeed;
 extern idCVar rt_refr_waveStrength;
 extern idCVar rt_raster_distortion;   // 1 = defer heat haze and air distortion for custom raster pass

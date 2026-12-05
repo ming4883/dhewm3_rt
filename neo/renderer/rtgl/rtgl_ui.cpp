@@ -504,7 +504,21 @@ void RTGL_SubmitWorldGuis( const void *cmdHead ) {
         for ( int i = 0; i < v->numDrawSurfs; i++ ) {
             const drawSurf_t *surf = v->drawSurfs[i];
             if ( !surf || !surf->geo || !surf->material ) { continue; }
-            if ( surf->material->GetSort() >= 0.0f ) { continue; } // SS_GUI only
+            // 2026-12-05 (mirror grime fix): this pass is for in-world SS_GUI
+            // panels ONLY. The old `sort >= 0` test admitted EVERY negative-sort
+            // surface, including SS_SUBVIEW (-3) mirror quads. Result: the
+            // mirror's own `blend gl_dst_color,gl_zero  map mirror.tga` multiply
+            // stage was rasterized a SECOND time (WORLD, depth bias 0.002) on
+            // top of the BLAS ray-traced MIRROR reflection -> coplanar z-fight
+            // (sharp diagonal) and the raw grime TGA painting over the clean
+            // reflection, which also made rt_mirror_grime inert (its F0 lives on
+            // the occluded BLAS surface). Verified A/B: `set rt_ui_worldGuis 0`
+            // removes the grime entirely. Keep the explicit mirror guard as a
+            // second line of defence so no SS_SUBVIEW material can leak in.
+            const float sort = surf->material->GetSort();
+            if ( sort != (float)SS_GUI || RTGL_IsMirrorSurface( surf->material ) ) {
+                continue;
+            }
             if ( !surf->space ) { continue; }
             const srfTriangles_t *tri = surf->geo;
             if ( tri->numVerts <= 0 || tri->numIndexes <= 0 ||

@@ -404,6 +404,42 @@ static bool RTGL_IsEyeRasterMaterial( const idMaterial *mat ) {
            RTGL_DecalBlendType( mat ) == 1;
 }
 
+// A true Doom 3 mirror quad: the `mirror` keyword sets sort = SS_SUBVIEW (-3)
+// and coverage = MC_OPAQUE (Material.cpp:1946), and its stage carries a
+// `mirrorRenderMap` dynamic image (DI_MIRROR_RENDER). SS_SUBVIEW also covers
+// viewscreens / remoteRenderMap / xray / in-world GUIs, which are NOT physical
+// mirrors, so require an actual DI_MIRROR_RENDER stage (or a "...mirror..."
+// material name as a fallback for mirrors authored without that stage) and
+// exclude anything with a GUI. Gated by rt_mirror_enable for a live A/B.
+bool RTGL_IsMirrorSurface( const idMaterial *mat ) {
+    if ( !mat || !rt_mirror_enable.GetBool() ) {
+        return false;
+    }
+    // Only subview-sorted opaque quads are mirror candidates.
+    if ( (int)mat->GetSort() != (int)SS_SUBVIEW ) {
+        return false;
+    }
+    // entityGui / gui materials are view screens, not mirrors.
+    if ( mat->HasGui() ) {
+        return false;
+    }
+    // Prefer the authoritative signal: a mirrorRenderMap stage.
+    bool hasMirrorRenderMap = false;
+    for ( int i = 0; i < mat->GetNumStages(); i++ ) {
+        const shaderStage_t *st = mat->GetStage( i );
+        if ( st && st->texture.dynamic == DI_MIRROR_RENDER ) {
+            hasMirrorRenderMap = true;
+            break;
+        }
+    }
+    if ( hasMirrorRenderMap ) {
+        return true;
+    }
+    // Fallback for mirror materials declared without a mirrorRenderMap stage:
+    // the material name contains "mirror" (e.g. textures/washroom/mirror).
+    return idStr::FindText( mat->GetName(), "mirror", false ) >= 0;
+}
+
 // The dedicated multiply-blend pipeline is ONLY correct for `blend filter`
 // (gl_dst_color,gl_zero) materials whose "transparency" is encoded in RGB
 // (white = identity), i.e. 24-bit TGAs with NO alpha channel. Doom 3's
@@ -480,6 +516,7 @@ static bool RTGL_FilterTextureHasRealAlpha( const idMaterial *mat ) {
 // cutout. Active only for the default rt_decal_mode 1 (0 legacy / 2 skip / 3
 // DECAL overlay keep their own paths). Eyeball iris materials also carry
 // bt==1 but are handled by RTGL_IsEyeRasterMaterial and must NOT be rerouted;
+// SS_SUBVIEW mirrors carry bt==1 too but are reflective BLAS geometry;
 // heat haze / spectrum are bt==0; 32-bit alpha-masked filter materials
 // (goggles/visors/shadow decals) are excluded by RTGL_FilterTextureHasRealAlpha.
 // Shared by the classifier and the texture bake so both always agree on the
@@ -489,7 +526,23 @@ static bool RTGL_UseMultiplyDecal( const idMaterial *mat ) {
            rt_decal_mode.GetInteger() == 1 &&
            RTGL_DecalBlendType( mat ) == 1 &&
            !RTGL_IsEyeRasterMaterial( mat ) &&
+           !RTGL_IsMirrorSurface( mat ) &&
            !RTGL_FilterTextureHasRealAlpha( mat );
+}
+
+// Quantize rt_mirror_grime (0..1) to 0..100. The quantized value is used for
+// BOTH the derived-texture name and the bake strength, so they always agree.
+// dhewm3 re-uploads all geometry as DYNAMIC each frame (VulkanDevice.cpp:1688
+// -> UploadPrimitive isStatic=false) and RTGL1 re-resolves pTextureName on
+// every upload (TextureManager.cpp:951). Embedding q in the name therefore
+// makes the cvar LIVE: a runtime `set rt_mirror_grime` rebinds the mirror the
+// SAME frame, with no map reload / vid_restart / game restart.
+static int RTGL_MirrorGrimePct( void ) {
+    float g = rt_mirror_grime.GetFloat();
+    if ( g < 0.0f ) { g = 0.0f; } else if ( g > 1.0f ) { g = 1.0f; }
+    int q = (int)( g * 100.0f + 0.5f );
+    if ( q < 0 ) { q = 0; } else if ( q > 100 ) { q = 100; }
+    return q;
 }
 
 // Gate the bake on rt_decal_mode:
@@ -502,7 +555,20 @@ static bool RTGL_UseMultiplyDecal( const idMaterial *mat ) {
 //                such as `skid`, `scorch`, `stain01`, `hair`): attenuates unmixed
 //                RGB by `(p[c] - mn) / 8` so unlit WORLD-raster alpha blending
 //                darkens dark floors instead of painting glowing orange/yellow marks!
+//   bakeMode 700+q (q=1..100) = mirror grime: lerp `washroom/mirror.tga` texels
+//                toward white by g=q/100 (q=100 = full grime, small q = faint).
+//                q is embedded in the mode so the derived name @rtgl_d<700+q>
+//                changes with the cvar -> LIVE rebind. q==0 -> no texture (clean).
 static int RTGL_DecalBakeMode( const idMaterial *mat ) {
+    // A true mirror is NOT a normal decal. Its stage carries blend-filter bits
+    // but with metallic=1 the albedo texture becomes F0, so the raw bright
+    // grime TGA paints an opaque layer over the reflection. Return 700+q so
+    // the derived texture name encodes the quantized grime strength; q==0
+    // returns 0 and RTGL_PrimaryTexture binds NO texture (white, clean mirror).
+    if ( RTGL_IsMirrorSurface( mat ) ) {
+        int q = RTGL_MirrorGrimePct();
+        return ( q > 0 ) ? ( 700 + q ) : 0;
+    }
     if ( RTGL_IsEyeRasterMaterial( mat ) ) { return 3; }
     int dm = rt_decal_mode.GetInteger();
     if ( dm != 1 && dm != 3 ) { return 0; }
@@ -648,6 +714,23 @@ static void RTGL_ProvideTexture( const char *loadName, const char *provideName, 
                 p[1] = 255;
                 p[2] = 255;
                 p[3] = (byte)cov;
+            } else if ( bakeMode >= 700 && bakeMode <= 800 ) {
+                // Mirror grime (LIVE, 2026-12-04). bakeMode = 700 + q where
+                // q = quantized rt_mirror_grime in 0..100; the SAME value is
+                // embedded in the derived texture name (@rtgl_d<700+q>), so a
+                // runtime cvar change rebinds the mirror the same frame. With
+                // metallic=1 the albedo texture IS F0, so the raw bright grime
+                // TGA paints an opaque layer over the reflection. Lerp each
+                // texel toward WHITE by g = q/100:
+                //   q=100 (g=1) -> original grime; small q -> faint dirty tint.
+                // `255 - (255 - v)*g` attenuates the grime chroma/darkness.
+                // Alpha stays opaque (the mirror quad is solid).
+                const float g = (float)( bakeMode - 700 ) * 0.01f;
+                for ( int c = 0; c < 3; c++ ) {
+                    int v = p[c];
+                    p[c] = (byte)( 255 - ( 255 - v ) * g + 0.5f );
+                }
+                p[3] = 255;
             } else if ( bakeMode == 4 ) {
                 // Translucent diffusemap decals (sentry_spot, floor_stripe,
                 // alphabet4, alphabet6, military_logo, corp_logo1, uacosticker,
@@ -748,6 +831,17 @@ static void RTGL_ProvideTexture( const char *loadName, const char *provideName, 
 // Returns a stable pointer or NULL (= albedo white).
 const char * RTGL_PrimaryTexture( const idMaterial *mat, const float *shaderRegisters ) {
     if ( !mat || mat->GetNumStages() <= 0 ) { return NULL; }
+
+    // Clean mirror (rt_mirror_grime quantized to 0): bind NO albedo texture.
+    // HitInfo.inl then falls back to the primary layer color (white), so with
+    // metallic=1 the reflector F0 is white and the reflection is un-tinted.
+    // Use the SAME quantization as RTGL_DecalBakeMode so a tiny g (e.g. 0.004,
+    // q=0) cannot slip into the bake==0 branch below and bind the RAW full-grime
+    // TGA. For q>0, RTGL_DecalBakeMode returns 700+q and the code below provides
+    // a whitened derived texture named @rtgl_d<700+q> -> LIVE rebind.
+    if ( RTGL_IsMirrorSurface( mat ) && RTGL_MirrorGrimePct() == 0 ) {
+        return NULL;
+    }
 
     // Heat haze / air distortion / refractive post-process surfaces (`textures/sfx/vp1`,
     // `vp1ghost`, `vpring*`, `outdoor_glass1`): stage 0 is an ARB2 `newStage` program
@@ -862,6 +956,22 @@ void RTGL_ClassifyMaterial( const idMaterial *mat,
                             RgMeshPrimitiveFlags *outFlags, float *outEmissive ) {
     RgMeshPrimitiveFlags flags = 0;
     float emissive = 0.0f;
+
+    // SS_SUBVIEW mirror quads (textures/washroom/mirror, ...): upload as a
+    // ray-traced MIRROR primitive. RTGL1 maps RG_MESH_PRIMITIVE_MIRROR to
+    // GEOM_INST_FLAG_REFLECT (GeomInfoManager.cpp) and the raygen reflect loop
+    // (RaygenPrimary.inl) traces a real reflection of the already-uploaded
+    // scene -- no subview render / mirrorRenderMap capture is needed. Keep the
+    // quad OPAQUE (no TRANSLUCENT) so it goes into the BLAS, NOT the WORLD
+    // rasterizer; FORCE_EXACT_NORMALS makes reflect() use the true mirror
+    // plane normal; NO_SHADOW avoids the plane casting a spurious shadow.
+    if ( RTGL_IsMirrorSurface( mat ) ) {
+        *outFlags = RG_MESH_PRIMITIVE_MIRROR |
+                    RG_MESH_PRIMITIVE_FORCE_EXACT_NORMALS |
+                    RG_MESH_PRIMITIVE_NO_SHADOW;
+        *outEmissive = 0.0f;
+        return;
+    }
 
     // (2026-11-14 fix) Iris / eyeball surfaces: route through the WORLD
     // raster channel instead of the ray-traced BLAS. As a coplanar
@@ -1240,6 +1350,14 @@ static void RTGL_EnsurePbrTableLoaded( void ) {
 
 void RTGL_GetMaterialPBR( const idMaterial *mat,
                           float *outRoughness, float *outMetallic ) {
+    // A mirror must be a crisp, fully metallic reflector regardless of
+    // rt_pbr_enable or its pbr_materials.cfg entry (washroom/mirror is listed
+    // as "ceramic" with roughness 0.2625 -> blurry reflection otherwise).
+    if ( RTGL_IsMirrorSurface( mat ) ) {
+        *outRoughness = 0.02f;
+        *outMetallic  = 1.0f;
+        return;
+    }
     if ( !rt_pbr_enable.GetBool() || !mat ) {
         *outRoughness = 1.0f;
         *outMetallic  = 0.0f;

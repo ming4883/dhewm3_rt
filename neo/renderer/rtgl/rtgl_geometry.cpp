@@ -33,6 +33,23 @@ static idList<uint64_t>          s_objectIDs;       // P2.5 rt_dbg_validateIDs
 static bool                      s_submittedThisFrame = false;
 static bool                      s_dumpSurfsThisFrame = false;
 
+// 2026-12-05 (mirror reflection culling fix): srfTriangles_t pointers already
+// uploaded this frame. The mirror subview's drawSurfs overlap the primary
+// view's, and RTGL1's InsertPrimitiveInfo dedups by uniqueObjectID
+// (Scene.cpp:769-790). Static surfaces use objectID = hash(tri), so a second
+// upload is rejected with a duplicate-ID warning; dynamic entities include a
+// per-frame ordinal in objectID, so a second upload would sneak in as an
+// OVERLAPPING duplicate BLAS instance. Deduping by the tri pointer here fixes
+// both and keeps the union of the two culled sets stable.
+static idList<const srfTriangles_t*> s_submittedGeom;
+
+static bool RTGL_WasGeomSubmitted( const srfTriangles_t *tri ) {
+    for ( int i = 0; i < s_submittedGeom.Num(); i++ ) {
+        if ( s_submittedGeom[i] == tri ) { return true; }
+    }
+    return false;
+}
+
 // P9: active "spectrum" (invisible-ink) light values collected from this
 // frame's viewLights. Doom 3 spectrum values seen in the shipped materials are
 // small integers (1, 2, 30, 31), so a fixed array + manual dedup is enough and
@@ -191,6 +208,7 @@ void RTGL_SubmitBeginFrame( void ) {
     s_verts.Clear();
     s_indices.Clear();
     s_objectIDs.Clear();
+    s_submittedGeom.Clear();
     s_submittedThisFrame = false;
     RTGL_ClearDeferredPostSurfs();
     memset( &g_heatHazePayload, 0, sizeof( g_heatHazePayload ) );
@@ -279,7 +297,7 @@ static bool RTGL_SpectrumVisible( const idMaterial *mat ) {
 }
 
 static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
-                             const idVec3 &camPos ) {
+                             const idVec3 &camPos, bool firstPersonViewer ) {
     g_rtglStats.drawSurfsSeen++;
 
     if ( !surf || !surf->geo || !surf->material ) {
@@ -380,8 +398,21 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
         g_rtglStats.skippedSurfs++;
         return;
     }
-    if ( sort < 0.0f || sort >= SS_POST_PROCESS ) {
+    // SS_SUBVIEW (sort=-3) mirror quads: RTGL_ClassifyMaterial tagged them
+    // RG_MESH_PRIMITIVE_MIRROR. Do NOT drop them -- upload as reflective
+    // geometry (RTGL1 reflect loop). Other negative-sort subviews (GUI /
+    // viewscreen / remote render) stay dropped.
+    const bool isMirror = ( primFlags & RG_MESH_PRIMITIVE_MIRROR ) != 0;
+    if ( ( sort < 0.0f && !isMirror ) || sort >= SS_POST_PROCESS ) {
+        if ( s_dumpSurfsThisFrame && sort < 0.0f ) {
+            common->Printf( "[RTGL_SUBVIEW_DROP] #%03d mat='%s' sort=%.1f -> NOT uploaded (non-mirror subview)\n",
+                            ordinal, surf->material->GetName(), sort );
+        }
         g_rtglStats.skippedSurfs++; return;
+    }
+    if ( isMirror && s_dumpSurfsThisFrame ) {
+        common->Printf( "[RTGL_MIRROR] #%03d mat='%s' sort=%.1f -> uploaded as ray-traced MIRROR\n",
+                        ordinal, surf->material->GetName(), sort );
     }
     // Carrier surfaces such as textures/common/entityGui have 0 shader stages
     // (IsDrawn() is true only because entityGui != 0) and sort == SS_MEDIUM.
@@ -752,6 +783,31 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
     if ( space && space->weaponDepthHack ) {
         mesh.flags |= RG_MESH_FIRST_PERSON;
     }
+    // 2026-12-05 (3rd-person player body blocks the camera): the mirror
+    // subview view has renderView.viewID = 0 (R_MirrorViewBySurface,
+    // tr_subview.cpp:220) so Doom 3 UN-suppresses the player's body there --
+    // RenderWorld_portals.cpp:614 skips the entity only when
+    // `suppressSurfaceInViewID == viewID`, and Player.cpp:1504/1511 set it to
+    // entityNumber+1 for the player body + head. That is exactly why the body
+    // shows up in the mirror reflection (correct) but, once pass 2 uploads the
+    // mirror subview's drawSurfs into the SHARED BLAS, also sits at the camera
+    // and blocks primary rays (huge black blob, bug6.png).
+    //
+    // RTGL1 has a purpose-built mechanism for this: RG_MESH_FIRST_PERSON_VIEWER
+    // maps to PV_FIRST_PERSON_VIEWER (VertexCollectorFilterType.cpp:102-104) ->
+    // INSTANCE_MASK_FIRST_PERSON_VIEWER (ASManager.cpp:1070-1073). The primary
+    // ray mask is `rayCullMaskWorld | INSTANCE_MASK_REFRACT |
+    // INSTANCE_MASK_FIRST_PERSON` (RaygenCommon.h:105), so it is INVISIBLE to
+    // primary rays; getReflectionRefractionCullMask returns
+    // `world | INSTANCE_MASK_FIRST_PERSON_VIEWER` for reflections
+    // (RaygenCommon.h:132-134), so it stays VISIBLE in the mirror. Using the
+    // engine's own suppressSurfaceInViewID as the detector means only the
+    // player's own body/head is tagged -- no hardcoded model names.
+    if ( firstPersonViewer && rt_mirror_playerViewer.GetBool() &&
+         space && space->entityDef &&
+         space->entityDef->parms.suppressSurfaceInViewID != 0 ) {
+        mesh.flags |= RG_MESH_FIRST_PERSON_VIEWER;
+    }
     mesh.uniqueObjectID = objectID;
     mesh.pMeshName = NULL;
     RTGL_IdentityTransform( &mesh.transform );
@@ -834,7 +890,7 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
         common->Printf( "[RTGL_SURF_UPLOAD] #%03d mat='%s' matPtr=0x%p sort=%.1f deform=%d "
                         "tex='%s' flags=0x%x [%s] emissive=%.6f primColor=0x%08x primAlpha=%.3f "
                         "blend=%s effect=%d oneOne=%d multiply=%d isOneOneAdd=%d stageCA=%.3f vcMode=%d "
-                        "vAlpha=[%d..%d] vRGB=[%d..%d] objID=0x%llx -> uploaded\n",
+                        "vAlpha=[%d..%d] vRGB=[%d..%d] objID=0x%llx viewer=%d -> uploaded\n",
                         ordinal, surf->material->GetName(), (void*)surf->material, sort,
                         (int)surf->material->Deform(),
                         texName ? texName : "<none>", (int)primFlags, flagStr,
@@ -842,7 +898,8 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
                         blendPred, isEffectSurf ? 1 : 0, isOneOne ? 1 : 0, isMultiply ? 1 : 0, isOneOneAdd ? 1 : 0,
                         isEffectSurf ? float( ( (uint32_t)stageColorPacked >> 24 ) & 255u ) / 255.0f : 1.0f,
                         (int)vcMode, vAlphaMin, vAlphaMax, vRGBMin, vRGBMax,
-                        (unsigned long long)mesh.uniqueObjectID );
+                        (unsigned long long)mesh.uniqueObjectID,
+                        ( mesh.flags & RG_MESH_FIRST_PERSON_VIEWER ) ? 1 : 0 );
     }
 
     RgResult r = rg.rgUploadMeshPrimitive( &mesh, &prim );
@@ -1056,28 +1113,71 @@ void RTGL_SubmitCommands( const void *cmdHead ) {
         }
     }
 
-    // Geometry from every RC_DRAW_VIEW.
+    // Geometry from every RC_DRAW_VIEW (two passes, 2026-12-05).
+    //
+    // Mirror reflection culling fix: the BLAS is what RTGL1's reflect loop
+    // (RaygenPrimary.inl:528-560) traces through. Uploading ONLY the primary
+    // view's frustum/PVS-culled drawSurfs leaves out geometry visible in the
+    // mirror but outside the primary frustum, so reflected contents pop
+    // in/out as the camera moves. Doom 3 already emits a mirror subview
+    // RC_DRAW_VIEW (R_MirrorRender -> R_MirrorViewBySurface -> R_RenderView,
+    // tr_main.cpp:1159) whose drawSurfs were culled with the REFLECTED camera
+    // and mirror clip plane. With rt_mirror_subviewGeom on, we upload the
+    // UNION of both culled sets, deduped by srfTriangles_t pointer.
+    //
+    // Why two passes: R_GenerateSubViews() is called before R_AddDrawViewCmd
+    // in R_RenderView, so the mirror subview's RC_DRAW_VIEW sits EARLIER in
+    // the command chain than the primary view's. A single in-order pass would
+    // therefore process mirror geometry first and shift the primary surfaces'
+    // ordinal -- and ordinal feeds objectID for dynamic entities
+    // (objectID = ... + ordinal), which would wreck temporal stability of the
+    // whole scene. Pass 1 reproduces the original primary-only behaviour
+    // EXACTLY (same ordering, same ordinals, same camPos). Pass 2 appends only
+    // the mirror subview's surfaces that were not already uploaded.
+    //
+    // Camera (camView above) and lights (rtgl_light.cpp) still come from the
+    // first non-subview view, so the reflected viewOrg/axis never leaks into
+    // RTGL_UploadCamera. Xray / remote / viewscreen subviews stay skipped.
+    const bool addMirrorView = rt_mirror_subviewGeom.GetBool() && rt_mirror_enable.GetBool();
     int budget = rt_dbg_maxSurfs.GetInteger();
     int ordinal = 0;
-    for ( const emptyCommand_t *c = cmd; c; c = (const emptyCommand_t *)c->next ) {
-        if ( c->commandId != RC_DRAW_VIEW ) { continue; }
-        const drawSurfsCommand_t *dv = (const drawSurfsCommand_t *)c;
-        const viewDef_t *v = dv->viewDef;
-        if ( !v ) { continue; }
-        // P-UI: 2D/GUI views are handled by RTGL_SubmitUI (swapchain overlays),
-        // not by the world-geometry path (RTGL_SubmitSurf drops sort<0 anyway).
-        if ( !v->viewEntitys ) { continue; }
-        if ( rt_dbg_skipSubViews.GetBool() &&
-             ( v->isSubview || v->isMirror || v->isXraySubview ) ) {
-            continue;
-        }
-        for ( int i = 0; i < v->numDrawSurfs; i++ ) {
-            if ( budget > 0 && g_rtglStats.primitives >= budget ) { break; }
-            const drawSurf_t *ds = v->drawSurfs[i];
-            if ( ds && ds->material && RTGL_IsSkySurface( ds->material ) ) {
-                RTGL_ObserveSkySurface( ds, v->floatTime );
+    idVec3 submitCamPos = camView ? camView->renderView.vieworg : vec3_origin;
+
+    for ( int pass = 0; pass < ( addMirrorView ? 2 : 1 ); pass++ ) {
+        for ( const emptyCommand_t *c = cmd; c; c = (const emptyCommand_t *)c->next ) {
+            if ( c->commandId != RC_DRAW_VIEW ) { continue; }
+            const drawSurfsCommand_t *dv = (const drawSurfsCommand_t *)c;
+            const viewDef_t *v = dv->viewDef;
+            if ( !v ) { continue; }
+            // P-UI: 2D/GUI views are handled by RTGL_SubmitUI (swapchain
+            // overlays), not by the world-geometry path.
+            if ( !v->viewEntitys ) { continue; }
+            const bool isMirrorView = v->isMirror && !v->isXraySubview;
+            const bool isSubView = v->isSubview || isMirrorView || v->isXraySubview;
+            if ( pass == 0 ) {
+                // Primary (and any explicitly allowed non-subview) views only.
+                if ( rt_dbg_skipSubViews.GetBool() && isSubView ) { continue; }
+            } else {
+                // Mirror subview exclusively. rt_dbg_skipSubViews is about
+                // skipping subview *renders*, not about BLAS geometry, so the
+                // dedicated rt_mirror_subviewGeom cvar (addMirrorView, which
+                // gated the existence of this pass) is the only gate here.
+                if ( !isMirrorView ) { continue; }
             }
-            RTGL_SubmitSurf( ds, ordinal++, v->renderView.vieworg );
+            for ( int i = 0; i < v->numDrawSurfs; i++ ) {
+                if ( budget > 0 && g_rtglStats.primitives >= budget ) { break; }
+                const drawSurf_t *ds = v->drawSurfs[i];
+                if ( !ds || !ds->geo ) { continue; }
+                // Cross-view dedup: the same tri appears in both the primary
+                // and mirror drawSurfs. Skip the second occurrence so each
+                // geometry instance enters the BLAS exactly once.
+                if ( RTGL_WasGeomSubmitted( ds->geo ) ) { continue; }
+                s_submittedGeom.Append( ds->geo );
+                if ( ds->material && RTGL_IsSkySurface( ds->material ) ) {
+                    RTGL_ObserveSkySurface( ds, v->floatTime );
+                }
+                RTGL_SubmitSurf( ds, ordinal++, submitCamPos, pass == 1 );
+            }
         }
     }
 

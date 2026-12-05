@@ -103,6 +103,7 @@ const rtglDeferredPostSurf_t * RTGL_GetDeferredPostSurf( int index );
 // Per-frame custom-pass payload (defined in rtgl_geometry.cpp).
 RgCustomPassHeatHazeFrame * RTGL_GetHeatHazePayload( void );
 bool         RTGL_IsDecal( const idMaterial *mat );  // multiply-blend decal detection (by blend bits, not sort)
+bool         RTGL_IsMirrorSurface( const idMaterial *mat );  // SS_SUBVIEW mirror quad (DI_MIRROR_RENDER stage), not GUI/viewscreen
 void         RTGL_ClassifyMaterial( const idMaterial *mat,
                                     RgMeshPrimitiveFlags *outFlags, float *outEmissive );
 void         RTGL_GetMaterialPBR( const idMaterial *mat,
