@@ -14,3 +14,8 @@
 /.vs*
 
 /neo/CMakeSettings.json
+
+# Launcher GUI: machine-specific paths / cvar overrides generated locally
+/launch-config.json
+/rtgl-debug.cfg.bak
+
