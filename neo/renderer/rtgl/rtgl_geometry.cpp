@@ -1168,15 +1168,27 @@ void RTGL_SubmitCommands( const void *cmdHead ) {
                 if ( budget > 0 && g_rtglStats.primitives >= budget ) { break; }
                 const drawSurf_t *ds = v->drawSurfs[i];
                 if ( !ds || !ds->geo ) { continue; }
-                // Cross-view dedup: the same tri appears in both the primary
-                // and mirror drawSurfs. Skip the second occurrence so each
-                // geometry instance enters the BLAS exactly once.
-                if ( RTGL_WasGeomSubmitted( ds->geo ) ) { continue; }
-                s_submittedGeom.Append( ds->geo );
+                // Cross-pass dedup is ONLY for the mirror subview (pass 1):
+                // skip tris that pass 0 actually uploaded, so the mirror union
+                // contains each geometry instance exactly once. Pass 0 must
+                // reproduce the pre-mirror-fix walker exactly -- submit EVERY
+                // drawSurf and let RTGL1 dedup by uniqueObjectID (ordinal-based).
+                // R_AddAmbientDrawsurfs shares one srfTriangles_t across many
+                // drawSurfs (different materials/transforms), so deduping the
+                // primary pass by tri pointer silently drops valid geometry.
+                if ( pass == 1 && RTGL_WasGeomSubmitted( ds->geo ) ) { continue; }
                 if ( ds->material && RTGL_IsSkySurface( ds->material ) ) {
                     RTGL_ObserveSkySurface( ds, v->floatTime );
                 }
+                const int before = g_rtglStats.primitives;
                 RTGL_SubmitSurf( ds, ordinal++, submitCamPos, pass == 1 );
+                // Record ONLY geometry that reached RTGL1. Appending before the
+                // upload decision (f59b5a9) let a DROPPED first occurrence
+                // suppress a later drawable drawSurf sharing the same tri.
+                // g_rtglStats.primitives increments only on RG_RESULT_SUCCESS.
+                if ( g_rtglStats.primitives > before ) {
+                    s_submittedGeom.Append( ds->geo );
+                }
             }
         }
     }
