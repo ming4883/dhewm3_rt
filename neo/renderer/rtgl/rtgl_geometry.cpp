@@ -296,6 +296,30 @@ static bool RTGL_SpectrumVisible( const idMaterial *mat ) {
     return false;
 }
 
+// Mirror of RTGL1 VulkanDevice.cpp:IsRasterized() (VulkanDevice.cpp:1554).
+// Primitives taking this path go straight into the WORLD raster pass with the
+// PRIMARY camera's view/proj; they never enter the TLAS, so the
+// FIRST_PERSON_VIEWER instance mask cannot hide them from the main view.
+// Keep the two predicates in sync: adding a raster-only flag here without
+// adding it in RTGL1 would reintroduce a leak.
+static bool RTGL_WillBeRasterized( const RgMeshInfo &mesh,
+                                   const RgMeshPrimitiveInfo &prim ) {
+    if ( prim.flags & RG_MESH_PRIMITIVE_DECAL ) { return true; }
+    if ( prim.flags & RG_MESH_PRIMITIVE_SKY ) { return true; }
+    if ( !( prim.flags & RG_MESH_PRIMITIVE_GLASS ) &&
+         !( mesh.flags & RG_MESH_FORCE_GLASS ) &&
+         !( prim.flags & RG_MESH_PRIMITIVE_WATER ) &&
+         !( mesh.flags & RG_MESH_FORCE_WATER ) &&
+         !( prim.flags & RG_MESH_PRIMITIVE_ACID ) ) {
+        if ( prim.flags & RG_MESH_PRIMITIVE_TRANSLUCENT ) { return true; }
+        // MESH_TRANSLUCENT_ALPHA_THRESHOLD = 0.98f (RTGL/Source/Const.h:55);
+        // alpha is the top byte of RgColor4DPacked32 (Utils.h:326).
+        const float alpha = float( ( uint32_t( prim.color ) >> 24 ) & 255u ) / 255.0f;
+        if ( alpha < 0.98f ) { return true; }
+    }
+    return false;
+}
+
 static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
                              const idVec3 &camPos, bool firstPersonViewer ) {
     g_rtglStats.drawSurfsSeen++;
@@ -801,11 +825,32 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
     // primary rays; getReflectionRefractionCullMask returns
     // `world | INSTANCE_MASK_FIRST_PERSON_VIEWER` for reflections
     // (RaygenCommon.h:132-134), so it stays VISIBLE in the mirror. Using the
-    // engine's own suppressSurfaceInViewID as the detector means only the
-    // player's own body/head is tagged -- no hardcoded model names.
+    // engine's own suppressSurfaceInViewID as the detector means only
+    // the player's own body/head is tagged -- no hardcoded model names.
+    //
+    // 2026-12-08 (bug4): the mask above is a TLAS INSTANCE mask ONLY. Eye/iris
+    // materials are DFRM_EYEBALL + blend filter, classified TRANSLUCENT, and
+    // RTGL1 routes TRANSLUCENT to the WORLD rasterizer, which draws into the
+    // primary framebuffer with the primary camera -- no TLAS, no mask. So the
+    // player's iris quads (models/characters/common/{left,right}player) still
+    // show up in the main view even though viewer=1 is logged. Drop those
+    // raster-only viewer surfaces BEFORE upload; all other viewer geometry
+    // stays in the BLAS so the mirror reflection is unchanged.
     if ( firstPersonViewer && rt_mirror_playerViewer.GetBool() &&
          space && space->entityDef &&
          space->entityDef->parms.suppressSurfaceInViewID != 0 ) {
+        RgMeshPrimitiveInfo probe = {};
+        probe.flags = primFlags;
+        probe.color = primColor;
+        if ( RTGL_WillBeRasterized( mesh, probe ) ) {
+            if ( s_dumpSurfsThisFrame ) {
+                common->Printf( "[RTGL_VIEWER_RASTER_DROP] #%03d mat='%s' "
+                                "flags=0x%x -> NOT uploaded (WORLD raster bypasses FIRST_PERSON_VIEWER)\n",
+                                ordinal, surf->material->GetName(), (int)primFlags );
+            }
+            g_rtglStats.skippedSurfs++;
+            return;
+        }
         mesh.flags |= RG_MESH_FIRST_PERSON_VIEWER;
     }
     mesh.uniqueObjectID = objectID;
