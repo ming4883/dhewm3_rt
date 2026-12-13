@@ -29,8 +29,24 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot
 $CfgSrc = Join-Path $Root 'rtgl-debug.cfg'
+$PbrCfgSrc = Join-Path $Root 'base\pbr\pbr_materials.cfg'
 $ConfigPath = Join-Path $Root 'launch-config.json'
 $VfsCfgDir = Join-Path $env:USERPROFILE 'Documents\My Games\dhewm3\base'
+
+# RTGL_EnsurePbrTableLoaded() reads "pbr/pbr_materials.cfg" through the
+# engine VFS, whose first search path is $VfsCfgDir (fs_basepath points at the
+# Steam data dir). The authored table only lives in the repo, so stage it into
+# the VFS on every launch. Without this the game silently falls back to the
+# heuristic PBR defaults in rtgl_material.cpp and edited @cat values never
+# take effect. Loaded once per process -> a restart is required to pick up edits.
+function Sync-PbrMaterialCfg {
+    if (-not (Test-Path -LiteralPath $PbrCfgSrc)) { return 'pbr_materials.cfg (source missing)' }
+    $destDir = Join-Path $VfsCfgDir 'pbr'
+    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+    $dest = Join-Path $destDir 'pbr_materials.cfg'
+    Copy-Item -LiteralPath $PbrCfgSrc -Destination $dest -Force
+    return 'pbr_materials.cfg -> VFS'
+}
 
 # ---------------------------------------------------------------------------
 # Option schema: the curated set of cvars exposed in the GUI.
@@ -59,7 +75,7 @@ $script:NumberOptions = @(
     @{ Cvar='rt_dbg_dumpLights';    Label='Dump lights every N frames';      Default=0;    Min=0;    Max=10000; Step=1 },
     @{ Cvar='rt_dbg_printRepeat';   Label='Log spam throttle (0=off)';       Default=300;  Min=0;    Max=100000; Step=10 },
     @{ Cvar='rt_light_intensity';   Label='Base light intensity';            Default=4000; Min=0;    Max=100000; Step=100 },
-    @{ Cvar='rt_volume_scatter';    Label='Fog scatter density';             Default=1.0;  Min=0;    Max=10;    Step=0.1 }
+    @{ Cvar='rt_volume_scatter';    Label='Fog scatter density';             Default=0.2;  Min=0;    Max=10;    Step=0.1 }
 )
 
 $script:ChoiceOptions = @(
@@ -280,10 +296,11 @@ function Invoke-Launch([hashtable]$c) {
     $exe = Join-Path $c.RtglBin 'dhewm3.exe'
     $cmdline = Get-LaunchCmdLine $c
     $cfgMsg = Write-GeneratedCfg $c
+    $pbrMsg = Sync-PbrMaterialCfg
     $devMsg = "RTGL dev panel: $(Get-RtglDeveloperMode $c) -> $($c.DeveloperMode) ($(Get-RtglJsonPath $c))"
 
     if ($script:DryRun) {
-        return "DRYRUN OK`n$cfgMsg`n$devMsg`n`nEXE : $exe`nARGS: $cmdline`nPATH: $($c.StockBin);`$env:PATH`nCWD : $($c.RtglBin)"
+        return "DRYRUN OK`n$cfgMsg`n$pbrMsg`n$devMsg`n`nEXE : $exe`nARGS: $cmdline`nPATH: $($c.StockBin);`$env:PATH`nCWD : $($c.RtglBin)"
     }
 
     $devMsg = Set-RtglDeveloperMode $c ([bool]$c.DeveloperMode)
@@ -301,7 +318,7 @@ function Invoke-Launch([hashtable]$c) {
     try {
         Set-Location -LiteralPath $c.RtglBin
         $p = Start-Process -FilePath $exe -ArgumentList $cmdline -PassThru -Wait
-        return "dhewm3 exited with code $($p.ExitCode)`n$cfgMsg`n$devMsg"
+        return "dhewm3 exited with code $($p.ExitCode)`n$cfgMsg`n$pbrMsg`n$devMsg"
     } finally {
         Set-Location -LiteralPath $prev
     }

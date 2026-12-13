@@ -43,6 +43,10 @@ extern idCVar rt_decal_mode;         // multiply-blend decals: 0 legacy, 1 baked
 extern idCVar rt_decal_multiply;     // 1 = dedicated gl_dst_color,gl_zero multiply-blend WORLD pipeline for `blend filter` decals (default); 0 = baked-alpha A/B
 extern idCVar rt_emissive_enable;      // 1 = enable mesh light emission from blend-add surfaces (default 1, 2026-11-14 restored)
 extern idCVar rt_emissive_mult;        // multiplier on surface emission when enabled (default 0.1)
+extern idCVar rt_emissive_mapBoost;    // RTGL1 texParams.emissionMapBoost: emissive radiance multiplier in the INDIRECT GI / specular-bounce path (reflections); RTGL1 default 100, pinned cfg sets 30
+extern idCVar rt_gi_twoLobe;          // 1 = Fresnel/metallic-weighted diffuse+GGX lobe split for indirect GI (two-lobe PBR)
+extern idCVar rt_gi_specLobeMinProb;  // minimum probability of the specular bounce lobe in two-lobe mode
+extern idCVar rt_gi_sampleRadianceClamp; // source energy clamp before ReSTIR (0 = off)
 extern idCVar rt_spectrum_mode;        // invisible-ink spectrum surface gate: 0 always show / 1 faithful (default) / 2 always hide
 extern idCVar rt_spectrum_additive;    // 1 = additive blend for spectrum surfaces (default); 0 = legacy alpha blend
 extern idCVar rt_normalmap_enable;   // 1 = bind Doom3 bump stages as in-memory normal maps (Plan B, default 1)

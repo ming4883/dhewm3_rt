@@ -85,6 +85,14 @@ idCVar rt_emissive_enable(      "rt_emissive_enable",      "1", CVAR_RENDERER | 
                                 "1 = enable mesh light emission from blend-add surfaces (0 = disable); scale via rt_emissive_mult; 2026-11-14 restored" );
 idCVar rt_emissive_mult(        "rt_emissive_mult",        "1.0", CVAR_RENDERER | CVAR_FLOAT,
                                 "multiplier on surface emission when enabled (renders glowing fixture bulbs in screenEmission)" );
+// RTGL1's `texParams.emissionMapBoost` is consumed ONLY by the indirect GI /
+// specular-bounce shaders (RtRaygenIndirect.inl: emis *= emissionMapBoost).
+// It is the knob that decides how strongly emissive surfaces show up in
+// reflections; RTGL1's own default is 100. Exposed as a LIVE cvar for A/B
+// without rebuild. 0 disables the GI-boost path while leaving direct screen
+// emission intact. The pinned rtgl-debug.cfg is authoritative at runtime.
+idCVar rt_emissive_mapBoost(    "rt_emissive_mapBoost",    "30.0", CVAR_RENDERER | CVAR_FLOAT,
+                                "emissive radiance multiplier in the INDIRECT GI / specular-bounce (reflection) path; higher values make emissive fixtures appear in reflections (A/B, live)" );
 // Invisible-ink ("spectrum") surfaces. Doom 3's ARB2 backend creates a
 // surface x light interaction ONLY when shader->Spectrum() ==
 // lightShader->Spectrum() (Interaction.cpp:894), so a spectrum pentagram /
@@ -160,6 +168,19 @@ idCVar rt_light_intensity(     "rt_light_intensity",     "4000", CVAR_RENDERER |
                                "base scale on imported sphere/spot light intensity; multiplied by (extent/refRadius)^sizeExponent" );
 idCVar rt_light_sizeExponent(  "rt_light_sizeExponent",  "1.8", CVAR_RENDERER | CVAR_FLOAT,
                                "scales intensity by (extent/refRadius)^exponent so larger Doom light volumes reach proportionally farther under RTGL1 1/d^2 falloff" );
+// Two-lobe indirect GI: sample diffuse AND GGX specular bounces with a
+// Fresnel/metallic-weighted split instead of the single useDiffuse() branch.
+// Enabled by default; set 0 for the legacy single-lobe estimator (A/B).
+// rt_light_* / rt_refl_* knobs only move energy, they do not fix the estimator.
+idCVar rt_gi_twoLobe(          "rt_gi_twoLobe",          "1", CVAR_RENDERER | CVAR_BOOL,
+                               "1 = Fresnel/metallic-weighted diffuse+GGX lobe split for indirect GI (two-lobe PBR); 0 = legacy single-lobe useDiffuse branch" );
+idCVar rt_gi_specLobeMinProb(  "rt_gi_specLobeMinProb",  "0.1", CVAR_RENDERER | CVAR_FLOAT,
+                               "minimum probability of choosing the GGX specular bounce lobe in rt_gi_twoLobe mode (0 = fully Fresnel-driven)" );
+// Source energy clamp for indirect sample radiance, applied BEFORE reservoir
+// encoding so high emissionMapBoost cannot dominate ReSTIR targetPdf and
+// spread fireflies. 0 = disabled; the pinned rtgl-debug.cfg sets 2.
+idCVar rt_gi_sampleRadianceClamp( "rt_gi_sampleRadianceClamp", "2", CVAR_RENDERER | CVAR_FLOAT,
+                               "cap indirect sample radiance at the source before ReSTIR (0 = off); e.g. 20 with emissionMapBoost 50 to stop demodulated-specular fireflies" );
 idCVar rt_refr_enable(         "rt_refr_enable",         "1", CVAR_RENDERER | CVAR_BOOL,
                                "enable path-traced refraction for heat haze, air distortion, glass, and water" );
 idCVar rt_refr_index(          "rt_refr_index",          "1.06", CVAR_RENDERER | CVAR_FLOAT,
@@ -305,7 +326,7 @@ idCVar rt_volumetric_select(   "rt_volumetric_select",   "0",    CVAR_RENDERER |
                                "1 = tag the portal-visible viewLight with the largest on-screen area as the volumetric light" );
 idCVar rt_volume_emissive(     "rt_volume_emissive",     "1",    CVAR_RENDERER | CVAR_BOOL,
                                "1 = inject all static emissive surfaces into the volumetric fog (uses RTGL1 ILLUMINATION_VOLUME)" );
-idCVar rt_volume_emissive_mult("rt_volume_emissive_mult", "1",  CVAR_RENDERER | CVAR_FLOAT,
+idCVar rt_volume_emissive_mult("rt_volume_emissive_mult", "3.0",  CVAR_RENDERER | CVAR_FLOAT,
                                "intensity of the emissive-surface contribution to volumetric fog (independent of rt_volume_lightMult)" );
 // All-light volumetric fog (P1): gate + independent injection intensity.
 idCVar rt_volume_allLights(    "rt_volume_allLights",    "1",   CVAR_RENDERER | CVAR_BOOL,
@@ -661,9 +682,11 @@ void RTGL_EndFrame( void ) {
     //    and `taaVarianceGamma = 6.0f` preserves full direct diffuse energy.
     // 2) Setting `ev100Min = -2.0f` (instead of default `0.0f`) lets auto-exposure
     //    properly expose dark Doom 3 rooms without crushing midtones.
-    // 3) Setting `emissionMapBoost = 2.0f` (instead of default `100.0f`) allows
-    //    `rt_emissive_enable = 1` (`rt_emissive_mult = 0.35`) to make fixture
-    //    panels visibly glow on screen without flooding indirect GI.
+    // 3) `emissionMapBoost` is now driven by the LIVE cvar `rt_emissive_mapBoost`
+    //    (default 2.0, RTGL1's own default is 100). It is consumed only by the
+    //    indirect GI / specular-bounce shaders, so raising it boosts emissive
+    //    surfaces in REFLECTIONS; `emissionMaxScreenColor` (below) stays fixed at
+    //    1.5 so the direct screen-space glow is unchanged -> clean A/B.
     RgDrawFrameTonemappingParams tnmp = {};
     tnmp.sType = RG_STRUCTURE_TYPE_DRAW_FRAME_TONEMAPPING_PARAMS;
     tnmp.pNext = NULL;
@@ -683,7 +706,7 @@ void RTGL_EndFrame( void ) {
     texParams.pNext = &tnmp;
     texParams.dynamicSamplerFilter = RG_SAMPLER_FILTER_LINEAR;
     texParams.normalMapStrength = 1.0f;
-    texParams.emissionMapBoost = rt_emissive_enable.GetBool() ? 2.0f : 0.0f;
+    texParams.emissionMapBoost = rt_emissive_enable.GetBool() ? rt_emissive_mapBoost.GetFloat() : 0.0f;
     texParams.emissionMaxScreenColor = rt_emissive_enable.GetBool() ? 1.5f : 0.0f;
     texParams.minRoughness = 0.0f;
     texParams.heightMapDepth = 0.02f;
@@ -697,6 +720,9 @@ void RTGL_EndFrame( void ) {
     RgDrawFrameIlluminationParams illum;
     RTGL_BuildIlluminationParams( &illum );
     illum.pNext = &texParams;
+    illum.enableTwoLobeIndirect = rt_gi_twoLobe.GetBool() ? 1 : 0;
+    illum.minSpecularLobeProbability = idMath::ClampFloat( 0.0f, 0.9f, rt_gi_specLobeMinProb.GetFloat() );
+    illum.indirectSampleRadianceClamp = idMath::ClampFloat( 0.0f, 100000.0f, rt_gi_sampleRadianceClamp.GetFloat() );
 
     // P7 volumetric fog. Linked after RgDrawFrameInfo via the drawInfo pNext
     // chain (illum -> texParams -> volum -> tonemapping). RTGL1 consumes
