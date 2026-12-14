@@ -181,6 +181,18 @@ idCVar rt_gi_specLobeMinProb(  "rt_gi_specLobeMinProb",  "0.1", CVAR_RENDERER | 
 // spread fireflies. 0 = disabled; the pinned rtgl-debug.cfg sets 2.
 idCVar rt_gi_sampleRadianceClamp( "rt_gi_sampleRadianceClamp", "2", CVAR_RENDERER | CVAR_FLOAT,
                                "cap indirect sample radiance at the source before ReSTIR (0 = off); e.g. 20 with emissionMapBoost 50 to stop demodulated-specular fireflies" );
+// Stage 4: NRD denoiser A/B gate + REBLUR tuning. Default 0 = the existing
+// A-SVGF denoiser (byte-identical); 1 = vendored NRD REBLUR_DIFFUSE_SPECULAR.
+idCVar rt_denoiser(            "rt_denoiser",             "0", CVAR_RENDERER | CVAR_BOOL,
+                               "0 = A-SVGF (default); 1 = vendored NRD REBLUR_DIFFUSE_SPECULAR (needs VK_KHR_compute_shader_derivatives)" );
+idCVar rt_nrdMethod(           "rt_nrdMethod",            "0", CVAR_RENDERER | CVAR_INTEGER,
+                               "NRD denoiser method (reserved: 0 = REBLUR_DIFFUSE_SPECULAR)" );
+idCVar rt_nrdMaxHistory(       "rt_nrdMaxHistory",        "0", CVAR_RENDERER | CVAR_INTEGER,
+                               "NRD maxAccumulatedFrameNum (0 = library default 30, capped at 63)" );
+idCVar rt_nrdHitDistScale(     "rt_nrdHitDistScale",      "1.0", CVAR_RENDERER | CVAR_FLOAT,
+                               "multiplicative scale on NRD REBLUR hit-distance params A/B/C (Doom-unit tuning, 1 = unchanged)" );
+idCVar rt_nrdValidation(       "rt_nrdValidation",        "0", CVAR_RENDERER | CVAR_BOOL,
+                               "1 = enable NRD's OUT_VALIDATION overlay (devmode debug view)" );
 idCVar rt_refr_enable(         "rt_refr_enable",         "1", CVAR_RENDERER | CVAR_BOOL,
                                "enable path-traced refraction for heat haze, air distortion, glass, and water" );
 idCVar rt_refr_index(          "rt_refr_index",          "1.06", CVAR_RENDERER | CVAR_FLOAT,
@@ -723,6 +735,11 @@ void RTGL_EndFrame( void ) {
     illum.enableTwoLobeIndirect = rt_gi_twoLobe.GetBool() ? 1 : 0;
     illum.minSpecularLobeProbability = idMath::ClampFloat( 0.0f, 0.9f, rt_gi_specLobeMinProb.GetFloat() );
     illum.indirectSampleRadianceClamp = idMath::ClampFloat( 0.0f, 100000.0f, rt_gi_sampleRadianceClamp.GetFloat() );
+    // Stage 4 NRD gate + tuning (default = A-SVGF, nothing moves until rt_denoiser 1).
+    illum.enableNrdDenoiser = rt_denoiser.GetBool() ? 1 : 0;
+    illum.nrdMaxAccumulatedFrameNum = (uint32_t)idMath::ClampInt( 0, 63, rt_nrdMaxHistory.GetInteger() );
+    illum.nrdHitDistanceScale = idMath::ClampFloat( 0.01f, 100.0f, rt_nrdHitDistScale.GetFloat() );
+    illum.nrdEnableValidation = rt_nrdValidation.GetBool() ? 1 : 0;
 
     // P7 volumetric fog. Linked after RgDrawFrameInfo via the drawInfo pNext
     // chain (illum -> texParams -> volum -> tonemapping). RTGL1 consumes

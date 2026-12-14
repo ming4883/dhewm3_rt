@@ -47,6 +47,11 @@ extern idCVar rt_emissive_mapBoost;    // RTGL1 texParams.emissionMapBoost: emis
 extern idCVar rt_gi_twoLobe;          // 1 = Fresnel/metallic-weighted diffuse+GGX lobe split for indirect GI (two-lobe PBR)
 extern idCVar rt_gi_specLobeMinProb;  // minimum probability of the specular bounce lobe in two-lobe mode
 extern idCVar rt_gi_sampleRadianceClamp; // source energy clamp before ReSTIR (0 = off)
+extern idCVar rt_denoiser;            // 0 = A-SVGF (default), 1 = vendored NRD REBLUR_DIFFUSE_SPECULAR
+extern idCVar rt_nrdMethod;           // NRD denoiser method (reserved)
+extern idCVar rt_nrdMaxHistory;       // NRD maxAccumulatedFrameNum (0 = library default)
+extern idCVar rt_nrdHitDistScale;     // scale on NRD REBLUR hit-distance params
+extern idCVar rt_nrdValidation;       // NRD OUT_VALIDATION overlay
 extern idCVar rt_spectrum_mode;        // invisible-ink spectrum surface gate: 0 always show / 1 faithful (default) / 2 always hide
 extern idCVar rt_spectrum_additive;    // 1 = additive blend for spectrum surfaces (default); 0 = legacy alpha blend
 extern idCVar rt_normalmap_enable;   // 1 = bind Doom3 bump stages as in-memory normal maps (Plan B, default 1)
