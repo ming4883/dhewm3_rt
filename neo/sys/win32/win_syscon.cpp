@@ -108,12 +108,21 @@ typedef struct {
 	int			suggestCount;		// number of items currently in the list
 	char		suggestNames[SUGGEST_MAX_ITEMS][MAX_EDIT_LINE];	// accepted value per row
 	char		suggestPrefix[MAX_EDIT_LINE];					// prefix the list was built for
+	char		suggestBefore[MAX_EDIT_LINE];					// input-line text before the completed token
+	char		suggestAfter[MAX_EDIT_LINE];					// input-line text after the completed token
 
 } WinConData;
 
 static WinConData s_wcd;
 
 static void Suggest_Hide( void );
+
+// Builds the full input line with the chosen completion spliced into the
+// completed token, preserving any prepended command and appended value.
+static void Suggest_AcceptedLine( int sel, char *out, int outSize ) {
+	idStr::snPrintf( out, outSize, "%s%s%s",
+					 s_wcd.suggestBefore, s_wcd.suggestNames[sel], s_wcd.suggestAfter );
+}
 
 static LRESULT CALLBACK ConWndProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 	static bool s_timePolarity;
@@ -164,8 +173,10 @@ static LRESULT CALLBACK ConWndProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM 
 				if ( s_wcd.suggestVisible ) {
 					int sel = (int) SendMessage( s_wcd.hwndSuggest, LB_GETCURSEL, 0, 0 );
 					if ( sel >= 0 && sel < s_wcd.suggestCount ) {
-						SetWindowText( s_wcd.hwndInputLine, s_wcd.suggestNames[sel] );
-						SendMessage( s_wcd.hwndInputLine, EM_SETSEL, strlen( s_wcd.suggestNames[sel] ), strlen( s_wcd.suggestNames[sel] ) );
+						char accepted[MAX_EDIT_LINE];
+						Suggest_AcceptedLine( sel, accepted, sizeof( accepted ) );
+						SetWindowText( s_wcd.hwndInputLine, accepted );
+						SendMessage( s_wcd.hwndInputLine, EM_SETSEL, strlen( accepted ), strlen( accepted ) );
 					}
 					Suggest_Hide();
 					SetFocus( s_wcd.hwndInputLine );
@@ -250,6 +261,49 @@ typedef struct {
 
 static WinConSuggest_t s_suggest;
 
+// Commands whose first ARGUMENT is a cvar name. Prepending one of these (or a
+// cvar's current "param value" such as "set rt_nrdHitDistScale 1") must not stop
+// the intellisense dropdown from matching the cvar: the engine's `set` family
+// all take the cvar name at argv(1), so complete that token instead of argv(0).
+static bool Suggest_IsCvarCommand( const char *cmd ) {
+	if ( !cmd || !cmd[0] ) {
+		return false;
+	}
+	static const char * const cmds[] = {
+		"set", "sets", "setu", "sett", "seta", "toggle", "reset"
+	};
+	for ( int i = 0; i < (int)( sizeof( cmds ) / sizeof( cmds[0] ) ); i++ ) {
+		if ( idStr::Icmp( cmd, cmds[i] ) == 0 ) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Byte offset of the start of token `index` in `line`. Tokens are the same
+// whitespace-separated words idCmdArgs::TokenizeString produces for cvar names
+// and `set` commands (no quoted strings in this context). -1 if not found.
+static int Suggest_TokenOffset( const char *line, int index ) {
+	int arg = 0;
+	const char *p = line;
+	while ( *p ) {
+		while ( *p == ' ' || *p == '\t' ) {
+			p++;
+		}
+		if ( !*p ) {
+			break;
+		}
+		if ( arg == index ) {
+			return (int)( p - line );
+		}
+		while ( *p && *p != ' ' && *p != '\t' ) {
+			p++;
+		}
+		arg++;
+	}
+	return -1;
+}
+
 static void Suggest_AddMatch( const char *s ) {
 	if ( s_suggest.count >= SUGGEST_MAX_ITEMS ) {
 		return;
@@ -284,12 +338,42 @@ static void Suggest_Hide( void ) {
 	s_wcd.suggestCount = 0;
 }
 
-static void Suggest_Show( const char *prefix ) {
+static void Suggest_Show( const char *line ) {
 	if ( !s_wcd.hwndSuggest || !cvarSystem->IsInitialized() ) {
 		return;
 	}
 
+	idCmdArgs args;
+	args.TokenizeString( line, false );
+
+	// Normally complete the command/cvar name at argv(0). For the `set` family
+	// the cvar name lives at argv(1), so complete that token instead. This makes
+	// "set rt_nrd..." and "set rt_nrdHitDistScale 1" both match the cvar.
+	int tokenIndex = 0;
+	if ( args.Argc() >= 1 && Suggest_IsCvarCommand( args.Argv( 0 ) ) ) {
+		tokenIndex = 1;
+	}
+
+	const char *prefix = args.Argv( tokenIndex );
 	idStr::Copynz( s_suggest.prefix, prefix, sizeof( s_suggest.prefix ) );
+
+	// Remember the text surrounding the token so accepting a suggestion can
+	// splice in the cvar name without dropping a prepended "set" or an
+	// appended value.
+	const int tokenOffset = Suggest_TokenOffset( line, tokenIndex );
+	s_wcd.suggestBefore[0] = '\0';
+	s_wcd.suggestAfter[0] = '\0';
+	if ( tokenOffset >= 0 ) {
+		int n = tokenOffset;
+		if ( n > MAX_EDIT_LINE - 1 ) {
+			n = MAX_EDIT_LINE - 1;
+		}
+		idStr::Copynz( s_wcd.suggestBefore, line, n + 1 );
+		s_wcd.suggestBefore[n] = '\0';
+		const char *after = line + tokenOffset + strlen( prefix );
+		idStr::Copynz( s_wcd.suggestAfter, after, sizeof( s_wcd.suggestAfter ) );
+	}
+
 	s_suggest.count = 0;
 
 	if ( s_suggest.prefix[0] == '\0' ) {
@@ -334,9 +418,7 @@ static void Suggest_Refresh( void ) {
 	}
 	char line[MAX_EDIT_LINE];
 	GetWindowText( s_wcd.hwndInputLine, line, MAX_EDIT_LINE );
-	idCmdArgs args;
-	args.TokenizeString( line, false );
-	Suggest_Show( args.Argv( 0 ) );
+	Suggest_Show( line );
 }
 
 static void Suggest_Move( int delta ) {
@@ -366,8 +448,10 @@ static bool Suggest_Accept( void ) {
 		Suggest_Hide();
 		return true;
 	}
-	SetWindowText( s_wcd.hwndInputLine, s_wcd.suggestNames[cur] );
-	SendMessage( s_wcd.hwndInputLine, EM_SETSEL, strlen( s_wcd.suggestNames[cur] ), strlen( s_wcd.suggestNames[cur] ) );
+	char accepted[MAX_EDIT_LINE];
+	Suggest_AcceptedLine( cur, accepted, sizeof( accepted ) );
+	SetWindowText( s_wcd.hwndInputLine, accepted );
+	SendMessage( s_wcd.hwndInputLine, EM_SETSEL, strlen( accepted ), strlen( accepted ) );
 	GetWindowText( s_wcd.hwndInputLine, s_wcd.consoleField.GetBuffer(), MAX_EDIT_LINE );
 	s_wcd.consoleField.SetCursor( strlen( s_wcd.consoleField.GetBuffer() ) );
 	Suggest_Hide();
@@ -592,6 +676,8 @@ void Sys_CreateConsole( void ) {
 	s_wcd.suggestVisible = false;
 	s_wcd.suggestCount = 0;
 	s_wcd.suggestPrefix[0] = '\0';
+	s_wcd.suggestBefore[0] = '\0';
+	s_wcd.suggestAfter[0] = '\0';
 
 	//
 	// create the buttons
