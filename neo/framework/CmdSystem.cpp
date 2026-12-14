@@ -64,6 +64,7 @@ public:
 
 	virtual void			CommandCompletion( void(*callback)( const char *s ) );
 	virtual void			ArgCompletion( const char *cmdString, void(*callback)( const char *s ) );
+	virtual const char *	GetCommandDescription( const char *cmdName ) const;
 
 	virtual void			BufferCommandText( cmdExecution_t exec, const char *text );
 	virtual void			ExecuteCommandBuffer( void );
@@ -440,6 +441,20 @@ void idCmdSystemLocal::CommandCompletion( void(*callback)( const char *s ) ) {
 	for ( cmd = commands; cmd; cmd = cmd->next ) {
 		callback( cmd->name );
 	}
+}
+
+/*
+============
+idCmdSystemLocal::GetCommandDescription
+============
+*/
+const char *idCmdSystemLocal::GetCommandDescription( const char *cmdName ) const {
+	for ( commandDef_t *cmd = commands; cmd; cmd = cmd->next ) {
+		if ( idStr::Icmp( cmd->name, cmdName ) == 0 ) {
+			return cmd->description ? cmd->description : "";
+		}
+	}
+	return "";
 }
 
 /*

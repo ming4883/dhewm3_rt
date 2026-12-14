@@ -31,6 +31,8 @@ If you have questions concerning this license or the applicable additional terms
 #include "framework/Common.h"
 #include "framework/KeyInput.h"
 #include "framework/EditField.h"
+#include "framework/CmdSystem.h"
+#include "idlib/CmdArgs.h"
 #include "sys/win32/rc/AFEditor_resource.h"
 #include "sys/win32/rc/doom_resource.h"
 
@@ -53,8 +55,14 @@ If you have questions concerning this license or the applicable additional terms
 
 #define EDIT_ID			100
 #define INPUT_ID		101
+#define SUGGEST_ID		102
 
 #define	COMMAND_HISTORY	64
+
+// Intellisense-style completion dropdown for the input line.
+#define SUGGEST_MAX_ROWS	10
+#define SUGGEST_MAX_ITEMS	64
+#define SUGGEST_LINE_CHARS	96
 
 typedef struct {
 	HWND		hWnd;
@@ -94,9 +102,18 @@ typedef struct {
 
 	idEditField	consoleField;
 
+	// completion dropdown
+	HWND		hwndSuggest;
+	bool		suggestVisible;
+	int			suggestCount;		// number of items currently in the list
+	char		suggestNames[SUGGEST_MAX_ITEMS][MAX_EDIT_LINE];	// accepted value per row
+	char		suggestPrefix[MAX_EDIT_LINE];					// prefix the list was built for
+
 } WinConData;
 
 static WinConData s_wcd;
+
+static void Suggest_Hide( void );
 
 static LRESULT CALLBACK ConWndProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 	static bool s_timePolarity;
@@ -143,6 +160,18 @@ static LRESULT CALLBACK ConWndProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM 
 			}
 			break;
 		case WM_COMMAND:
+			if ( ( HWND ) lParam == s_wcd.hwndSuggest && HIWORD( wParam ) == LBN_DBLCLK ) {
+				if ( s_wcd.suggestVisible ) {
+					int sel = (int) SendMessage( s_wcd.hwndSuggest, LB_GETCURSEL, 0, 0 );
+					if ( sel >= 0 && sel < s_wcd.suggestCount ) {
+						SetWindowText( s_wcd.hwndInputLine, s_wcd.suggestNames[sel] );
+						SendMessage( s_wcd.hwndInputLine, EM_SETSEL, strlen( s_wcd.suggestNames[sel] ), strlen( s_wcd.suggestNames[sel] ) );
+					}
+					Suggest_Hide();
+					SetFocus( s_wcd.hwndInputLine );
+				}
+				break;
+			}
 			if ( wParam == COPY_ID ) {
 				SendMessage( s_wcd.hwndBuffer, EM_SETSEL, 0, -1 );
 				SendMessage( s_wcd.hwndBuffer, WM_COPY, 0, 0 );
@@ -200,18 +229,179 @@ static LRESULT CALLBACK ConWndProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM 
 	return DefWindowProc( hWnd, uMsg, wParam, lParam );
 }
 
+/*
+================
+WinCon completion dropdown
+
+The engine already has prefix-based completion callbacks (cmdSystem->
+CommandCompletion / cvarSystem->CommandCompletion, used by idEditField::
+AutoComplete). Here we reuse those to build an intellisense-style listbox
+that appears as you type, showing the cvar/command name and its registered
+description. Runs on the main thread, so calling into the cvar/cmd systems
+from the input line's window proc is safe.
+================
+*/
+typedef struct {
+	char	prefix[MAX_EDIT_LINE];
+	char	names[SUGGEST_MAX_ITEMS][MAX_EDIT_LINE];
+	char	lines[SUGGEST_MAX_ITEMS][SUGGEST_LINE_CHARS];
+	int		count;
+} WinConSuggest_t;
+
+static WinConSuggest_t s_suggest;
+
+static void Suggest_AddMatch( const char *s ) {
+	if ( s_suggest.count >= SUGGEST_MAX_ITEMS ) {
+		return;
+	}
+	if ( idStr::Icmpn( s, s_suggest.prefix, strlen( s_suggest.prefix ) ) != 0 ) {
+		return;
+	}
+
+	const char *desc = "";
+	idCVar *cvar = cvarSystem->Find( s );
+	if ( cvar && cvar->GetDescription() && cvar->GetDescription()[0] ) {
+		desc = cvar->GetDescription();
+	} else {
+		desc = cmdSystem->GetCommandDescription( s );
+	}
+
+	idStr::Copynz( s_suggest.names[s_suggest.count], s, sizeof( s_suggest.names[0] ) );
+	if ( desc && desc[0] ) {
+		idStr::snPrintf( s_suggest.lines[s_suggest.count], sizeof( s_suggest.lines[0] ), "%s  -  %s", s, desc );
+	} else {
+		idStr::snPrintf( s_suggest.lines[s_suggest.count], sizeof( s_suggest.lines[0] ), "%s", s );
+	}
+	s_suggest.count++;
+}
+
+static void Suggest_Hide( void ) {
+	if ( !s_wcd.hwndSuggest ) {
+		return;
+	}
+	ShowWindow( s_wcd.hwndSuggest, SW_HIDE );
+	s_wcd.suggestVisible = false;
+	s_wcd.suggestCount = 0;
+}
+
+static void Suggest_Show( const char *prefix ) {
+	if ( !s_wcd.hwndSuggest || !cvarSystem->IsInitialized() ) {
+		return;
+	}
+
+	idStr::Copynz( s_suggest.prefix, prefix, sizeof( s_suggest.prefix ) );
+	s_suggest.count = 0;
+
+	if ( s_suggest.prefix[0] == '\0' ) {
+		Suggest_Hide();
+		return;
+	}
+
+	cmdSystem->CommandCompletion( Suggest_AddMatch );
+	cvarSystem->CommandCompletion( Suggest_AddMatch );
+
+	if ( s_suggest.count == 0 ) {
+		Suggest_Hide();
+		return;
+	}
+
+	SendMessage( s_wcd.hwndSuggest, WM_SETREDRAW, FALSE, 0 );
+	SendMessage( s_wcd.hwndSuggest, LB_RESETCONTENT, 0, 0 );
+	for ( int i = 0; i < s_suggest.count; i++ ) {
+		SendMessage( s_wcd.hwndSuggest, LB_ADDSTRING, 0, ( LPARAM ) s_suggest.lines[i] );
+		idStr::Copynz( s_wcd.suggestNames[i], s_suggest.names[i], sizeof( s_wcd.suggestNames[0] ) );
+	}
+	SendMessage( s_wcd.hwndSuggest, LB_SETCURSEL, 0, 0 );
+	SendMessage( s_wcd.hwndSuggest, WM_SETREDRAW, TRUE, 0 );
+
+	// size to at most SUGGEST_MAX_ROWS. Children are positioned in the
+	// console's client coords (the input line sits at 6,400 528x20), so place
+	// the list directly above it. GetWindowRect would give screen coords here.
+	int rows = s_suggest.count < SUGGEST_MAX_ROWS ? s_suggest.count : SUGGEST_MAX_ROWS;
+	int itemHeight = (int) SendMessage( s_wcd.hwndSuggest, LB_GETITEMHEIGHT, 0, 0 );
+	int height = rows * itemHeight + 2;
+	SetWindowPos( s_wcd.hwndSuggest, HWND_TOP, 6, 400 - height - 2,
+				  528, height, SWP_NOACTIVATE | SWP_SHOWWINDOW );
+
+	s_wcd.suggestVisible = true;
+	s_wcd.suggestCount = s_suggest.count;
+	idStr::Copynz( s_wcd.suggestPrefix, s_suggest.prefix, sizeof( s_wcd.suggestPrefix ) );
+}
+
+static void Suggest_Refresh( void ) {
+	if ( !s_wcd.hwndSuggest ) {
+		return;
+	}
+	char line[MAX_EDIT_LINE];
+	GetWindowText( s_wcd.hwndInputLine, line, MAX_EDIT_LINE );
+	idCmdArgs args;
+	args.TokenizeString( line, false );
+	Suggest_Show( args.Argv( 0 ) );
+}
+
+static void Suggest_Move( int delta ) {
+	if ( !s_wcd.suggestVisible || s_wcd.suggestCount == 0 ) {
+		return;
+	}
+	int cur = (int) SendMessage( s_wcd.hwndSuggest, LB_GETCURSEL, 0, 0 );
+	if ( cur < 0 ) {
+		cur = 0;
+	}
+	cur += delta;
+	if ( cur < 0 ) {
+		cur = s_wcd.suggestCount - 1;
+	} else if ( cur >= s_wcd.suggestCount ) {
+		cur = 0;
+	}
+	SendMessage( s_wcd.hwndSuggest, LB_SETCURSEL, cur, 0 );
+}
+
+// Returns true if the currently highlighted suggestion was accepted.
+static bool Suggest_Accept( void ) {
+	if ( !s_wcd.suggestVisible ) {
+		return false;
+	}
+	int cur = (int) SendMessage( s_wcd.hwndSuggest, LB_GETCURSEL, 0, 0 );
+	if ( cur < 0 || cur >= s_wcd.suggestCount ) {
+		Suggest_Hide();
+		return true;
+	}
+	SetWindowText( s_wcd.hwndInputLine, s_wcd.suggestNames[cur] );
+	SendMessage( s_wcd.hwndInputLine, EM_SETSEL, strlen( s_wcd.suggestNames[cur] ), strlen( s_wcd.suggestNames[cur] ) );
+	GetWindowText( s_wcd.hwndInputLine, s_wcd.consoleField.GetBuffer(), MAX_EDIT_LINE );
+	s_wcd.consoleField.SetCursor( strlen( s_wcd.consoleField.GetBuffer() ) );
+	Suggest_Hide();
+	return true;
+}
+
 LONG WINAPI InputLineWndProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 	int key, cursor;
 	switch ( uMsg ) {
 	case WM_KILLFOCUS:
-		if ( ( HWND ) wParam == s_wcd.hWnd || ( HWND ) wParam == s_wcd.hwndErrorBox ) {
+		if ( ( HWND ) wParam == s_wcd.hWnd || ( HWND ) wParam == s_wcd.hwndErrorBox || ( HWND ) wParam == s_wcd.hwndSuggest ) {
 			SetFocus( hWnd );
 			return 0;
 		}
+		Suggest_Hide();
 		break;
 
 	case WM_KEYDOWN:
 		key = Win_MapKey( lParam );
+
+		if ( s_wcd.suggestVisible ) {
+			if ( ( key == K_UPARROW ) || ( key == K_KP_UPARROW ) ) {
+				Suggest_Move( -1 );
+				return 0;
+			}
+			if ( ( key == K_DOWNARROW ) || ( key == K_KP_DOWNARROW ) ) {
+				Suggest_Move( 1 );
+				return 0;
+			}
+			if ( key == K_ESCAPE ) {
+				Suggest_Hide();
+				return 0;
+			}
+		}
 
 		// command history
 		if ( ( key == K_UPARROW ) || ( key == K_KP_UPARROW ) ) {
@@ -247,6 +437,10 @@ LONG WINAPI InputLineWndProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam
 
 		// enter the line
 		if ( key == K_ENTER || key == K_KP_ENTER ) {
+			if ( s_wcd.suggestVisible ) {
+				Suggest_Accept();
+				return 0;
+			}
 			strncat( s_wcd.consoleText, s_wcd.consoleField.GetBuffer(), sizeof( s_wcd.consoleText ) - strlen( s_wcd.consoleText ) - 5 );
 			strcat( s_wcd.consoleText, "\n" );
 			SetWindowText( s_wcd.hwndInputLine, "" );
@@ -259,12 +453,22 @@ LONG WINAPI InputLineWndProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam
 			s_wcd.historyLine = s_wcd.nextHistoryLine;
 
 			s_wcd.consoleField.Clear();
+			Suggest_Hide();
 
+			return 0;
+		}
+
+		if ( key == K_ESCAPE ) {
+			Suggest_Hide();
 			return 0;
 		}
 
 		// command completion
 		if ( key == K_TAB ) {
+			if ( s_wcd.suggestVisible ) {
+				Suggest_Accept();
+				return 0;
+			}
 			s_wcd.consoleField.AutoComplete();
 
 			SetWindowText( s_wcd.hwndInputLine, s_wcd.consoleField.GetBuffer() );
@@ -282,7 +486,15 @@ LONG WINAPI InputLineWndProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam
 		break;
 	}
 
-	return CallWindowProc( (WNDPROC)s_wcd.SysInputLineWndProc, hWnd, uMsg, wParam, lParam );
+	LRESULT result = CallWindowProc( (WNDPROC)s_wcd.SysInputLineWndProc, hWnd, uMsg, wParam, lParam );
+
+	// WM_CHAR reaching here is a normal character (Enter/Tab/Escape returned
+	// above). The edit control has now inserted it, so rebuild the suggestion
+	// list from the updated input text.
+	if ( uMsg == WM_CHAR ) {
+		Suggest_Refresh();
+	}
+	return result;
 }
 
 /*
@@ -364,6 +576,22 @@ void Sys_CreateConsole( void ) {
 												s_wcd.hWnd,
 												( HMENU ) INPUT_ID,	// child window ID
 												win32.hInstance, NULL );
+
+	//
+	// create the intellisense-style completion dropdown (hidden until typing)
+	//
+	s_wcd.hwndSuggest = CreateWindow( "listbox", NULL, WS_CHILD | WS_BORDER | WS_VSCROLL |
+												LBS_NOTIFY | LBS_HASSTRINGS,
+												6, 260, 528, 140,
+												s_wcd.hWnd,
+												( HMENU ) SUGGEST_ID,
+												win32.hInstance, NULL );
+	if ( s_wcd.hwndSuggest ) {
+		SendMessage( s_wcd.hwndSuggest, WM_SETFONT, ( WPARAM ) s_wcd.hfBufferFont, 0 );
+	}
+	s_wcd.suggestVisible = false;
+	s_wcd.suggestCount = 0;
+	s_wcd.suggestPrefix[0] = '\0';
 
 	//
 	// create the buttons
