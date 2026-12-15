@@ -873,6 +873,17 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
     pbrExt.metallicDefault  = pbrMetallic;
     pbrExt.roughnessDefault = pbrRoughness;
 
+    // Single intrinsic emissive radiance (Le) for this primitive. emissive
+    // (prim.emissive, 0..1) remains the "is emissive" / pipeline selector;
+    // radiance is the unbounded physical scale shared by screen emission,
+    // bounces and fog. Gate by the enable cvar and by the classified emissive.
+    RgMeshPrimitiveEmissiveRadianceEXT radianceExt = {};
+    radianceExt.sType = RG_STRUCTURE_TYPE_MESH_PRIMITIVE_EMISSIVE_RADIANCE_EXT;
+    radianceExt.pNext = NULL;
+    radianceExt.radiance = ( emissive > 0.0f && rt_emissive_enable.GetBool() )
+                               ? rt_emissive_mult.GetFloat() : 0.0f;
+    pbrExt.pNext = &radianceExt;
+
     RgMeshPrimitiveInfo prim = {};
     prim.sType = RG_STRUCTURE_TYPE_MESH_PRIMITIVE_INFO;
     prim.pNext = &pbrExt;

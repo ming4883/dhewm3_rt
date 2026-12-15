@@ -42,8 +42,7 @@ extern idCVar rt_dbg_forceSkyColor;   // DIAG: force RG_SKY_TYPE_COLOR + magenta
 extern idCVar rt_decal_mode;         // multiply-blend decals: 0 legacy, 1 baked-alpha cutout, 2 skip, 3 DECAL overlay
 extern idCVar rt_decal_multiply;     // 1 = dedicated gl_dst_color,gl_zero multiply-blend WORLD pipeline for `blend filter` decals (default); 0 = baked-alpha A/B
 extern idCVar rt_emissive_enable;      // 1 = enable mesh light emission from blend-add surfaces (default 1, 2026-11-14 restored)
-extern idCVar rt_emissive_mult;        // multiplier on surface emission when enabled (default 0.1)
-extern idCVar rt_emissive_mapBoost;    // RTGL1 texParams.emissionMapBoost: emissive radiance multiplier in the INDIRECT GI / specular-bounce path (reflections); RTGL1 default 100, pinned cfg sets 30
+extern idCVar rt_emissive_mult;        // global intrinsic emissive radiance (Le) scale, via RgMeshPrimitiveEmissiveRadianceEXT (default 2.0)
 extern idCVar rt_gi_twoLobe;          // 1 = Fresnel/metallic-weighted diffuse+GGX lobe split for indirect GI (two-lobe PBR)
 extern idCVar rt_gi_specLobeMinProb;  // minimum probability of the specular bounce lobe in two-lobe mode
 extern idCVar rt_gi_sampleRadianceClamp; // source energy clamp before ReSTIR (0 = off)

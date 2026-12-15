@@ -83,16 +83,13 @@ idCVar rt_decal_multiply(       "rt_decal_multiply",       "1", CVAR_RENDERER | 
                                 "1 = draw blend filter decals with the dedicated gl_dst_color,gl_zero multiply pipeline (white=transparent, preserves floor detail, default); 0 = legacy baked-alpha cutout" );
 idCVar rt_emissive_enable(      "rt_emissive_enable",      "1", CVAR_RENDERER | CVAR_BOOL,
                                 "1 = enable mesh light emission from blend-add surfaces (0 = disable); scale via rt_emissive_mult; 2026-11-14 restored" );
-idCVar rt_emissive_mult(        "rt_emissive_mult",        "1.0", CVAR_RENDERER | CVAR_FLOAT,
-                                "multiplier on surface emission when enabled (renders glowing fixture bulbs in screenEmission)" );
-// RTGL1's `texParams.emissionMapBoost` is consumed ONLY by the indirect GI /
-// specular-bounce shaders (RtRaygenIndirect.inl: emis *= emissionMapBoost).
-// It is the knob that decides how strongly emissive surfaces show up in
-// reflections; RTGL1's own default is 100. Exposed as a LIVE cvar for A/B
-// without rebuild. 0 disables the GI-boost path while leaving direct screen
-// emission intact. The pinned rtgl-debug.cfg is authoritative at runtime.
-idCVar rt_emissive_mapBoost(    "rt_emissive_mapBoost",    "30.0", CVAR_RENDERER | CVAR_FLOAT,
-                                "emissive radiance multiplier in the INDIRECT GI / specular-bounce (reflection) path; higher values make emissive fixtures appear in reflections (A/B, live)" );
+// Global intrinsic emissive radiance (Le) scale. Sent per-primitive through
+// RgMeshPrimitiveEmissiveRadianceEXT so the SAME value feeds camera-visible
+// screen emission, indirect/specular bounces, WORLD-raster emission and fog
+// surfels -- replacing the old per-bounce-only emissionMapBoost (which made
+// bounce radiance 30x the on-screen value and seeded ReSTIR fireflies).
+idCVar rt_emissive_mult(        "rt_emissive_mult",        "2.0", CVAR_RENDERER | CVAR_FLOAT,
+                                "intrinsic emissive radiance (Le) scale for emissive surfaces; single value for screen + GI (unbounded, 0 = no emission)" );
 // Invisible-ink ("spectrum") surfaces. Doom 3's ARB2 backend creates a
 // surface x light interaction ONLY when shader->Spectrum() ==
 // lightShader->Spectrum() (Interaction.cpp:894), so a spectrum pentagram /
@@ -177,10 +174,10 @@ idCVar rt_gi_twoLobe(          "rt_gi_twoLobe",          "1", CVAR_RENDERER | CV
 idCVar rt_gi_specLobeMinProb(  "rt_gi_specLobeMinProb",  "0.1", CVAR_RENDERER | CVAR_FLOAT,
                                "minimum probability of choosing the GGX specular bounce lobe in rt_gi_twoLobe mode (0 = fully Fresnel-driven)" );
 // Source energy clamp for indirect sample radiance, applied BEFORE reservoir
-// encoding so high emissionMapBoost cannot dominate ReSTIR targetPdf and
-// spread fireflies. 0 = disabled; the pinned rtgl-debug.cfg sets 2.
+// encoding so a high intrinsic emissive radiance cannot dominate ReSTIR
+// targetPdf and spread fireflies. 0 = disabled; the pinned rtgl-debug.cfg sets 2.
 idCVar rt_gi_sampleRadianceClamp( "rt_gi_sampleRadianceClamp", "2", CVAR_RENDERER | CVAR_FLOAT,
-                               "cap indirect sample radiance at the source before ReSTIR (0 = off); e.g. 20 with emissionMapBoost 50 to stop demodulated-specular fireflies" );
+                               "cap indirect sample radiance at the source before ReSTIR (0 = off); e.g. 20 with rt_emissive_mult 30 to stop emissive fireflies" );
 // Stage 4: NRD denoiser A/B gate + REBLUR tuning. Default 0 = the existing
 // A-SVGF denoiser (byte-identical); 1 = vendored NRD REBLUR_DIFFUSE_SPECULAR.
 idCVar rt_denoiser(            "rt_denoiser",             "0", CVAR_RENDERER | CVAR_BOOL,
@@ -694,11 +691,12 @@ void RTGL_EndFrame( void ) {
     //    and `taaVarianceGamma = 6.0f` preserves full direct diffuse energy.
     // 2) Setting `ev100Min = -2.0f` (instead of default `0.0f`) lets auto-exposure
     //    properly expose dark Doom 3 rooms without crushing midtones.
-    // 3) `emissionMapBoost` is now driven by the LIVE cvar `rt_emissive_mapBoost`
-    //    (default 2.0, RTGL1's own default is 100). It is consumed only by the
-    //    indirect GI / specular-bounce shaders, so raising it boosts emissive
-    //    surfaces in REFLECTIONS; `emissionMaxScreenColor` (below) stays fixed at
-    //    1.5 so the direct screen-space glow is unchanged -> clean A/B.
+    // 3) Emissive radiance is now a single intrinsic Le per primitive
+    //    (RgMeshPrimitiveEmissiveRadianceEXT, driven by rt_emissive_mult),
+    //    consumed by screen emission, indirect bounces and fog surfels alike.
+    //    The old reflection-only emissionMapBoost is gone, so the camera and
+    //    the GI estimator see identical radiance; emissionMaxScreenColor is
+    //    just the display/bloom scale.
     RgDrawFrameTonemappingParams tnmp = {};
     tnmp.sType = RG_STRUCTURE_TYPE_DRAW_FRAME_TONEMAPPING_PARAMS;
     tnmp.pNext = NULL;
@@ -718,7 +716,10 @@ void RTGL_EndFrame( void ) {
     texParams.pNext = &tnmp;
     texParams.dynamicSamplerFilter = RG_SAMPLER_FILTER_LINEAR;
     texParams.normalMapStrength = 1.0f;
-    texParams.emissionMapBoost = rt_emissive_enable.GetBool() ? rt_emissive_mapBoost.GetFloat() : 0.0f;
+    // emissionMaxScreenColor is now a pure display/bloom scale: emissive
+    // radiance is carried by RgMeshPrimitiveEmissiveRadianceEXT (rt_emissive_mult),
+    // so keep this modest to hold direct-view glow steady while GI sees the
+    // same intrinsic Le.
     texParams.emissionMaxScreenColor = rt_emissive_enable.GetBool() ? 1.5f : 0.0f;
     texParams.minRoughness = 0.0f;
     texParams.heightMapDepth = 0.02f;
