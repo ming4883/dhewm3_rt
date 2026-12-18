@@ -113,6 +113,7 @@ void         RTGL_GetMaterialPBR( const idMaterial *mat,
 // P4 lights / sky (rtgl_light.cpp / rtgl_sky.cpp)
 // ---------------------------------------------------------------------------
 void         RTGL_LightBeginFrame( void );                    // reset per-frame light-id registry
+void         RTGL_EmitLightViz( const idVec3 &pos, float radius, RgColor4DPacked32 color, int mode, uint64_t uid ); // debug gizmo (rt_dbg_lightViz path)
 void         RTGL_SubmitLights( const void *cmdHead );       // walk viewLights, rgUploadLight
 void         RTGL_SubmitUI( const void *cmdHead );           // P-UI: 2D GUI views -> swapchained overlay primitives
 void         RTGL_SubmitWorldGuis( const void *cmdHead );    // P-UI: 3D-view SS_GUI quads -> world-space swapchain overlays

@@ -70,6 +70,237 @@
 
 static idList<RgPrimitiveVertex> s_uiVerts;
 static idList<uint32_t>          s_uiIndices;
+// --- Option 1 (2026-12-17): flat-colour BLAS emit proxy per GUI panel --------
+// In-world GUI panels are WORLD-rasterized (never in the BLAS), so the ray-traced
+// mirror / indirect bounces / fog cannot see their emission. For each visible
+// panel we upload ONE dynamic BLAS proxy quad carrying a constant colour sampled
+// from the GUI's own stage registers (approximated by a 3x3 grid of the panel's
+// drawSurfs). HitInfo.inl turns colorFactor_base into h.albedo, and emission =
+// h.albedo * emissiveMult * emissiveRadiance reaches reflection/refraction rays,
+// indirect bounces and volumetric surfels. The primary-ray screen emission is
+// suppressed by RG_MESH_PRIMITIVE_NO_PRIMARY_EMISSION (RTGL1 shader change), so
+// the on-screen WORLD-raster overlay is not brightened by the flat colour.
+struct rtglGuiEmitPanel_t {
+    uint64_t           key;      // quantized world-space panel origin
+    float              mm[16];   // GUI local -> world (first drawSurf's)
+    const srfTriangles_t *tri;   // geometry of the first drawSurf (proxy quad)
+    float              cr, cg, cb;   // accumulated colour (linear)
+    float              w;            // sample weight
+    uint64_t           uid;
+    idVec3             cam;          // camera world pos (for the depth push)
+};
+static idList<rtglGuiEmitPanel_t> s_guiEmitPanels;
+
+static uint64_t RTGL_GuiEmitKey( const float mm[16] ) {
+    // All content quads of one physical panel share the same modelMatrix
+    // translation (EmitToCurrentView passes the same matrix to every surf).
+    // Quantize to 0.25 Doom units to get a stable per-panel key.
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [ &h ]( float f ) {
+        uint32_t v = (uint32_t)(int)( f * 4.0f );
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix( mm[12] ); mix( mm[13] ); mix( mm[14] );
+    return h;
+}
+
+// Defined after RTGL_EvalGuiStage (which it uses).
+static void RTGL_GuiEmitAccumulate( const drawSurf_t *surf, int surfIndex,
+                                    const idVec3 &cam );
+
+// Debug: placement log + optional rt_dbg_lightViz gizmo for each proxy panel.
+static void RTGL_GuiEmitDebug( const rtglGuiEmitPanel_t &p,
+                               RgColor4DPacked32 color,
+                               const idVec3 &center, int dbg );
+
+// Flush one flat-colour BLAS proxy primitive per accumulated panel.
+static void RTGL_GuiEmitFlush( void ) {
+    if ( !rg.rgUploadMeshPrimitive ) { return; }
+    static idList<RgPrimitiveVertex> verts;
+    static idList<uint32_t>          idx;
+    const float radiance = rt_ui_guiEmit_radiance.GetFloat();
+    if ( radiance <= 0.0f ) { return; }
+
+    for ( int i = 0; i < s_guiEmitPanels.Num(); i++ ) {
+        const rtglGuiEmitPanel_t &p = s_guiEmitPanels[i];
+        if ( p.w <= 0.0f || !p.tri || p.tri->numVerts <= 0 ) { continue; }
+        float r = p.cr / p.w, g = p.cg / p.w, b = p.cb / p.w;
+        // Normalize to the brightest channel so the packed colour keeps the
+        // panel's hue while radiance controls the energy (intensity cvar).
+        float peak = r;
+        if ( g > peak ) { peak = g; }
+        if ( b > peak ) { peak = b; }
+        if ( peak > 0.0f ) { const float s = 1.0f / peak; r *= s; g *= s; b *= s; }
+        RgColor4DPacked32 color = RTGL_PackColorF( r, g, b, 1.0f );
+
+        const srfTriangles_t *tri = p.tri;
+        const float push     = rt_ui_guiEmit_depthPush.GetFloat();
+        const int   pushMode = rt_ui_guiEmit_pushMode.GetInteger();
+
+        // Mode 1: derive the geometric face normal from the SAME world-space
+        // positions about to be uploaded, so it is correct regardless of the
+        // (0,0,1) GUI-local vertex normals / Doom3's clockwise winding. Orient
+        // it into the camera-facing hemisphere so the offset lands on the
+        // visible side of the panel. A degenerate normal stays zero -> no push.
+        idVec3 faceNormal( 0.0f, 0.0f, 0.0f );
+        if ( push > 0.0f && pushMode == 1 && tri->numIndexes >= 3 &&
+             tri->indexes[0] < tri->numVerts && tri->indexes[1] < tri->numVerts &&
+             tri->indexes[2] < tri->numVerts ) {
+            auto ToWorld = [ &p ]( const idDrawVert &v ) -> idVec3 {
+                return idVec3( p.mm[0]*v.xyz.x + p.mm[4]*v.xyz.y + p.mm[8] *v.xyz.z + p.mm[12],
+                               p.mm[1]*v.xyz.x + p.mm[5]*v.xyz.y + p.mm[9] *v.xyz.z + p.mm[13],
+                               p.mm[2]*v.xyz.x + p.mm[6]*v.xyz.y + p.mm[10]*v.xyz.z + p.mm[14] );
+            };
+            const idVec3 w0 = ToWorld( tri->verts[ tri->indexes[0] ] );
+            const idVec3 w1 = ToWorld( tri->verts[ tri->indexes[1] ] );
+            const idVec3 w2 = ToWorld( tri->verts[ tri->indexes[2] ] );
+            faceNormal.Cross( w1 - w0, w2 - w0 );
+            if ( faceNormal.Length() > 1e-6f ) {
+                faceNormal.Normalize();
+                if ( faceNormal * ( p.cam - w0 ) < 0.0f ) {
+                    faceNormal = -faceNormal;
+                }
+            } else {
+                faceNormal.Set( 0.0f, 0.0f, 0.0f );
+            }
+        }
+
+        verts.Clear();
+        idx.Clear();
+        verts.SetNum( tri->numVerts );
+        for ( int k = 0; k < tri->numVerts; k++ ) {
+            const idDrawVert &src = tri->verts[k];
+            float x = src.xyz.x, y = src.xyz.y, z = src.xyz.z;
+            // GUI local -> world (column-major, same as WORLD-raster path).
+            float wx = p.mm[0]*x + p.mm[4]*y + p.mm[8] *z + p.mm[12];
+            float wy = p.mm[1]*x + p.mm[5]*y + p.mm[9] *z + p.mm[13];
+            float wz = p.mm[2]*x + p.mm[6]*y + p.mm[10]*z + p.mm[14];
+            // Coplanar-occlusion push: the panel's opaque BLAS face sits at the
+            // exact same depth as this quad. Move the proxy a fixed distance to
+            // the camera side so reflection/indirect rays hit it first. The
+            // primary-ray emission is suppressed, so nothing shows on-screen.
+            if ( push > 0.0f ) {
+                if ( pushMode == 1 ) {
+                    // Geometric face normal: depth advantage d/|cos(theta)| is
+                    // >= d for any camera-side ray, but screen proj shifts a bit.
+                    wx += faceNormal.x * push;
+                    wy += faceNormal.y * push;
+                    wz += faceNormal.z * push;
+                } else {
+                    // View ray: screen projection is exactly unchanged.
+                    idVec3 d( p.cam.x - wx, p.cam.y - wy, p.cam.z - wz );
+                    const float len = d.Length();
+                    if ( len > 1e-4f ) {
+                        const float s = push / len;
+                        wx += d.x * s; wy += d.y * s; wz += d.z * s;
+                    }
+                }
+            }
+            RgPrimitiveVertex &dst = verts[k];
+            dst.position[0] = wx;
+            dst.position[1] = wy;
+            dst.position[2] = wz;
+            dst.normalPacked = 0;
+            dst.texCoord[0] = src.st.x;
+            dst.texCoord[1] = src.st.y;
+            dst.color = 0xFFFFFFFF;
+            dst._pad0 = 0;
+        }
+        idx.SetNum( tri->numIndexes );
+        for ( int k = 0; k < tri->numIndexes; k++ ) { idx[k] = (uint32_t)tri->indexes[k]; }
+
+        RgMeshInfo mesh = {};
+        mesh.sType = RG_STRUCTURE_TYPE_MESH_INFO;
+        mesh.pNext = NULL;
+        mesh.flags = 0;
+        mesh.uniqueObjectID = p.uid;
+        mesh.pMeshName = NULL;
+        RTGL_IdentityTransform( &mesh.transform );  // verts already in world
+        mesh.isExportable = 0;
+        mesh.animationTime = 0.0f;
+        mesh.localLightsIntensity = 1.0f;
+
+        RgMeshPrimitiveEmissiveRadianceEXT radianceExt = {};
+        radianceExt.sType = RG_STRUCTURE_TYPE_MESH_PRIMITIVE_EMISSIVE_RADIANCE_EXT;
+        radianceExt.pNext = NULL;
+        radianceExt.radiance = radiance;
+
+        RgMeshPrimitiveInfo prim = {};
+        prim.sType = RG_STRUCTURE_TYPE_MESH_PRIMITIVE_INFO;
+        prim.pNext = &radianceExt;
+        // OPAQUE (not TRANSLUCENT) so it goes into the BLAS, NOT the WORLD
+        // rasterizer (VulkanDevice::IsRasterized). NO_SHADOW -> PV_WORLD_1,
+        // NO_PRIMARY_EMISSION -> suppress the primary screen-emission write.
+        // FORCE_EXACT_NORMALS makes the flat quad shade correctly.
+        // NO_PRIMARY_VISIBILITY: proxy goes into a dedicated TLAS mask so it
+        // is invisible to primary (camera) rays and can never write depth in
+        // front of the crisp WORLD-raster GUI overlay. It is still hit by
+        // reflection/refraction and indirect rays (RaygenCommon.h OR's the bit
+        // into those cull masks), which is where its emission is needed.
+        prim.flags = RG_MESH_PRIMITIVE_NO_SHADOW |
+                     RG_MESH_PRIMITIVE_NO_PRIMARY_EMISSION |
+                     RG_MESH_PRIMITIVE_NO_PRIMARY_VISIBILITY |
+                     RG_MESH_PRIMITIVE_FORCE_EXACT_NORMALS;
+        prim.primitiveIndexInMesh = 0;
+        prim.pVertices = verts.Ptr();
+        prim.vertexCount = (uint32_t)verts.Num();
+        prim.pIndices = idx.Ptr();
+        prim.indexCount = (uint32_t)idx.Num();
+        prim.pTextureName = NULL;   // 1x1 white -> h.albedo = colorFactor_base
+        prim.textureFrame = 0;
+        prim.color = color;
+        prim.emissive = 1.0f;      // emitter flag / emissiveMult = 1
+        prim.classicLight = 1.0f;
+
+        // World-space centroid of the (pushed) proxy verts, for the debug gizmo.
+        idVec3 center( 0.0f, 0.0f, 0.0f );
+        for ( int k = 0; k < verts.Num(); k++ ) {
+            center.x += verts[k].position[0];
+            center.y += verts[k].position[1];
+            center.z += verts[k].position[2];
+        }
+        if ( verts.Num() > 0 ) {
+            const float inv = 1.0f / (float)verts.Num();
+            center.x *= inv; center.y *= inv; center.z *= inv;
+        }
+        const int emDbg = rt_ui_guiEmit_debug.GetInteger();
+        if ( emDbg > 0 ) { RTGL_GuiEmitDebug( p, color, center, emDbg ); }
+
+        RgResult upRes = rg.rgUploadMeshPrimitive( &mesh, &prim );
+        if ( upRes == RG_RESULT_SUCCESS || upRes == RG_RESULT_SUCCESS_FOUND_MESH ) {
+            g_rtglStats.guiEmitPanels++;
+        }
+    }
+}
+
+// Debug helper for the GUI emit proxy: throttled placement line + optional
+// rt_dbg_lightViz gizmo showing WHERE the proxy quad sits in the world.
+static void RTGL_GuiEmitDebug( const rtglGuiEmitPanel_t &p,
+                               RgColor4DPacked32 color,
+                               const idVec3 &center, int dbg ) {
+    static int s_emitPrintCount = 0;
+    const int rep = rt_dbg_printRepeat.GetInteger();
+    const bool print = ( rep <= 0 ) || ( ( s_emitPrintCount++ % rep ) == 0 );
+    if ( print ) {
+        common->Printf( "[RTGL GUI-EMIT] f=%d uid=0x%llX pos=(%8.1f %8.1f %8.1f) "
+                        "col=#%08X rgb=(%.2f %.2f %.2f) w=%.1f push=%.2f mode=%d nv=%d\n",
+                        g_rtglFrameIndex, (unsigned long long)p.uid,
+                        center.x, center.y, center.z, (unsigned int)color,
+                        float( color & 255u ) / 255.0f,
+                        float( ( color >> 8 ) & 255u ) / 255.0f,
+                        float( ( color >> 16 ) & 255u ) / 255.0f,
+                        p.w, rt_ui_guiEmit_depthPush.GetFloat(),
+                        rt_ui_guiEmit_pushMode.GetInteger(),
+                        p.tri ? p.tri->numVerts : 0 );
+    }
+    if ( dbg >= 2 ) {
+        const int vizMode = rt_dbg_lightViz.GetInteger();
+        if ( vizMode > 0 ) {
+            RTGL_EmitLightViz( center, 8.0f, color, vizMode, p.uid );
+        }
+    }
+}
 
 // Identity matrix, valid for the whole call (rgUploadMeshPrimitive copies the
 // 16 floats into the collector; see RasterizedDataCollector.cpp:286).
@@ -204,6 +435,56 @@ static bool RTGL_EvalGuiStage( const drawSurf_t *surf, int stageIndex,
         out->texMat[1][2] = regs[ stage->texture.matrix[1][2] ];
     }
     return true;
+}
+
+// Sample the evaluated GUI stage colour of one drawSurf and fold it into the
+// panel's accumulated colour. Every drawSurf of a panel is a "sample point"
+// (a 3x3 grid is a good mental model): average the visible stages' register
+// colours, normalized per panel, so major colour changes (red->green animation)
+// are captured while per-element detail is intentionally not.
+static void RTGL_GuiEmitAccumulate( const drawSurf_t *surf, int surfIndex,
+                                    const idVec3 &cam ) {
+    if ( !surf->space ) { return; }
+    const float *mm = surf->space->modelMatrix;
+    uint64_t key = RTGL_GuiEmitKey( mm );
+
+    rtglGuiEmitPanel_t *p = NULL;
+    for ( int i = 0; i < s_guiEmitPanels.Num(); i++ ) {
+        if ( s_guiEmitPanels[i].key == key ) { p = &s_guiEmitPanels[i]; break; }
+    }
+    if ( !p ) {
+        rtglGuiEmitPanel_t np;
+        memset( &np, 0, sizeof( np ) );
+        np.key = key;
+        memcpy( np.mm, mm, sizeof( np.mm ) );
+        np.tri = surf->geo;
+        np.cr = np.cg = np.cb = 0.0f;
+        np.w = 0.0f;
+        np.uid = 0x9000000000000000ULL | ( key & 0x0FFFFFFFFFFFFFFFULL );
+        np.cam = cam;
+        s_guiEmitPanels.Append( np );
+        p = &s_guiEmitPanels[ s_guiEmitPanels.Num() - 1 ];
+    }
+
+    // Average the evaluated stage register colours, weighted by luminance so
+    // bright (coloured) elements dominate over dim/black backgrounds.
+    const int nStages = surf->material->GetNumStages();
+    for ( int st = 0; st < nStages; st++ ) {
+        rtglGuiStageDraw_t s;
+        if ( !RTGL_EvalGuiStage( surf, st, &s ) ) { continue; }
+        const float *regs = surf->shaderRegisters;
+        const shaderStage_t *stage = surf->material->GetStage( st );
+        float r = 1.0f, g = 1.0f, b = 1.0f;
+        if ( regs && stage ) {
+            r = regs[ stage->color.registers[0] ];
+            g = regs[ stage->color.registers[1] ];
+            b = regs[ stage->color.registers[2] ];
+        }
+        const float lum = r + g + b;
+        if ( lum <= 0.0f ) { continue; }
+        p->cr += r; p->cg += g; p->cb += b;
+        p->w += 1.0f;
+    }
 }
 
 void RTGL_SubmitUI( const void *cmdHead ) {
@@ -489,6 +770,9 @@ void RTGL_SubmitWorldGuis( const void *cmdHead ) {
     const emptyCommand_t *cmd = (const emptyCommand_t *)cmdHead;
     if ( !cmd ) { return; }
 
+    s_guiEmitPanels.Clear();
+    const bool guiEmit = rt_ui_guiEmit_enable.GetBool();
+
     const int   mode  = rt_ui_worldGuisMode.GetInteger();  // 0=swapchain, 1=world
     const bool  flipY = rt_ui_worldGuisFlipY.GetBool();
     const float bias  = rt_ui_worldGuisDepthBias.GetFloat();
@@ -533,9 +817,15 @@ void RTGL_SubmitWorldGuis( const void *cmdHead ) {
             if ( r == RG_RESULT_SUCCESS || r == RG_RESULT_SUCCESS_FOUND_MESH ) {
                 g_rtglStats.worldGuiPrims++;
                 g_rtglStats.worldGuiVerts += tri->numVerts;
+                // Option 1 (flat-colour BLAS emit proxy): accumulate the GUI
+                // stage colour of this panel; one proxy quad is flushed below.
+                if ( guiEmit ) {
+                    RTGL_GuiEmitAccumulate( surf, i, v->renderView.vieworg );
+                }
             }
         }
     }
+    if ( guiEmit ) { RTGL_GuiEmitFlush(); }
 }
 
 #endif // D3_RTGL

@@ -995,11 +995,11 @@ void RTGL_ReportStats( void ) {
         g_rtglStats.skippedNoShadow, g_rtglStats.lightDuplicates,
         g_rtglStats.failedLightUploads );
     common->Printf( "[RTGL] frame %d | ui surfs=%d prims=%d verts=%d | "
-        "worldGui(mode=%d) surfs=%d prims=%d verts=%d\n",
+        "worldGui(mode=%d) surfs=%d prims=%d verts=%d guiEmit=%d\n",
         g_rtglFrameIndex, g_rtglStats.uiSurfs, g_rtglStats.uiPrims,
         g_rtglStats.uiVerts, rt_ui_worldGuisMode.GetInteger(),
         g_rtglStats.worldGuiSurfs, g_rtglStats.worldGuiPrims,
-        g_rtglStats.worldGuiVerts );
+        g_rtglStats.worldGuiVerts, g_rtglStats.guiEmitPanels );
 }
 
 // Project one local-space vertex to normalized [0,1] screen coordinates using

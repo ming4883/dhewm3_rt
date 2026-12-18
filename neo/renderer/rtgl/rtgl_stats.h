@@ -24,6 +24,7 @@ struct rtglFrameStats_t {
     int worldGuiSurfs;       // P-UI: in-world (3D-view) GUI drawSurfs seen
     int worldGuiPrims;       // P-UI: in-world GUI swapchained primitives uploaded
     int worldGuiVerts;       // P-UI: in-world GUI vertices uploaded
+    int guiEmitPanels;       // P-UI: flat-colour BLAS emit proxy quads uploaded for GUI panels
 
     // P4
     int lightsSeen;          // viewLights on all RC_DRAW_VIEW views
@@ -59,6 +60,7 @@ struct rtglFrameStats_t {
         worldGuiSurfs = 0;
         worldGuiPrims = 0;
         worldGuiVerts = 0;
+        guiEmitPanels = 0;
         lightsSeen = 0;
         lightsUploaded = 0;
         sphereLights = 0;

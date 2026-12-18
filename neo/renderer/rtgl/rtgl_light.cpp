@@ -392,8 +392,8 @@ static void RTGL_VizBuildWire( idList<RgPrimitiveVertex> &verts,
     }
 }
 
-static void RTGL_EmitLightViz( const idVec3 &pos, float radius,
-                               RgColor4DPacked32 color, int mode, uint64_t uid ) {
+void RTGL_EmitLightViz( const idVec3 &pos, float radius,
+                                RgColor4DPacked32 color, int mode, uint64_t uid ) {
     if ( !rg.rgUploadMeshPrimitive || radius <= 0.0f ) { return; }
     static idList<RgPrimitiveVertex> verts;
     static idList<uint32_t>          idx;

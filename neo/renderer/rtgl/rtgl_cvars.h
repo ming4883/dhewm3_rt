@@ -60,6 +60,11 @@ extern idCVar rt_ui_worldGuis;       // 1 = draw in-world interactive GUI surfac
 extern idCVar rt_ui_worldGuisFlipY;  // 1 = vertically flip in-world GUI overlay (safety net for Y convention)
 extern idCVar rt_ui_worldGuisMode;   // 1 = WORLD raster (depth-tested vs scene); 0 = old swapchain (no depth)
 extern idCVar rt_ui_worldGuisDepthBias; // pull GUI slightly toward camera to win depth test on coplanar wall
+extern idCVar rt_ui_guiEmit_enable;   // 1 = upload a flat-colour BLAS proxy quad per GUI (reflections/GI/bounces see the screen emission)
+extern idCVar rt_ui_guiEmit_radiance; // intrinsic radiance of the GUI emit proxy (shared by reflections/indirect/fog surfels)
+extern idCVar rt_ui_guiEmit_depthPush; // world units to move the BLAS emit proxy toward the camera (avoids coplanar occlusion by the panel's opaque BLAS face)
+extern idCVar rt_ui_guiEmit_pushMode; // 0 = push along the view ray (screen proj unchanged); 1 = along the geometric face normal (angle-independent depth advantage)
+extern idCVar rt_ui_guiEmit_debug;   // 1 = print per-panel proxy placement; 2 = also emit rt_dbg_lightViz gizmo; 0 = off
 extern idCVar rt_eye_worldRaster;    // 1 = route eyeball/iris materials through WORLD raster (alpha-tested, depth-tested) instead of ray-traced BLAS
 extern idCVar rt_eye_depthPush;      // Doom-unit camera-ward push for coplanar iris quads (rt_eye_worldRaster only)
 extern idCVar rt_pbr_enable;         // 1 = assign per-material PBR roughness/metallic from pbr_materials.cfg + heuristics

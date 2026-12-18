@@ -130,6 +130,38 @@ idCVar rt_ui_worldGuisMode(    "rt_ui_worldGuisMode",    "1", CVAR_RENDERER | CV
                                 "1 = WORLD raster channel (depth-tested against the ray-traced scene, DEFAULT); 0 = old swapchain overlay (draws on top, no depth)" );
 idCVar rt_ui_worldGuisDepthBias("rt_ui_worldGuisDepthBias","0.002", CVAR_RENDERER | CVAR_FLOAT,
                                 "fraction of the view ray to pull in-world GUI toward the camera so it wins the depth test on a coplanar wall (0 = off)" );
+// Option 1 (2026-12-17): flat-colour BLAS proxy per in-world GUI panel.
+// A 3x3 sample of the evaluated GUI stage colours is packed into prim.color,
+// then h.albedo * emissiveMult * emissiveRadiance (HitInfo.inl) supplies a
+// constant-colour emitter that reflection/refraction rays, indirect bounces
+// and volumetric surfels can see (the WORLD-raster GUI overlay covers the same
+// screen area afterwards, so the flat colour is not visible on-screen). The
+// RG_MESH_PRIMITIVE_NO_PRIMARY_EMISSION flag suppresses the primary-ray screen
+// emission so the on-screen panel isn't brightened by the proxy's own colour.
+idCVar rt_ui_guiEmit_enable(   "rt_ui_guiEmit_enable",   "0",   CVAR_RENDERER | CVAR_BOOL,
+                                "1 = upload a flat-colour BLAS emit proxy per in-world GUI panel (reflections/GI/fog); 0 = off (A/B)" );
+idCVar rt_ui_guiEmit_radiance( "rt_ui_guiEmit_radiance", "2.0", CVAR_RENDERER | CVAR_FLOAT,
+                                "intrinsic radiance of the GUI emit proxy; shared by reflections, indirect bounces and fog surfels" );
+// 2026-12-18 (mc_underground start-area fix): the panel's visible face is ALSO
+// uploaded to the BLAS as opaque WORLD_0 geometry, coplanar with the GUI content
+// quad. The emit proxy (NO_SHADOW -> WORLD_1) sits at the exact same depth, so a
+// reflection/indirect ray (mask includes WORLD_0|WORLD_1) usually hits the opaque
+// face first and the proxy's emission is lost. Push the proxy toward the camera
+// by an absolute world distance (like rt_eye_depthPush) so it wins. 0 = A/B off.
+idCVar rt_ui_guiEmit_depthPush( "rt_ui_guiEmit_depthPush", "0.5", CVAR_RENDERER | CVAR_FLOAT,
+                                "Doom units to push the BLAS GUI emit proxy toward the camera so it isn't occluded by the coplanar opaque panel face; 0 = off (A/B)" );
+// 2026-12-18: A/B for the push DIRECTION. Mode 0 moves each vertex along the
+// (cam - vertex) view ray: screen projection is exactly unchanged, but the
+// depth advantage for an oblique reflection/indirect ray is d*cos(theta) and
+// degrades to 0 near grazing. Mode 1 moves along the quad's geometric face
+// normal (derived from the same uploaded world positions, oriented toward the
+// camera): the depth advantage d/|cos(theta)| is >= d for every camera-side
+// ray, but the screen projection shifts slightly with view angle. Both modes
+// are baked once at upload; tracing never recomputes the offset.
+idCVar rt_ui_guiEmit_pushMode(  "rt_ui_guiEmit_pushMode",  "0",   CVAR_RENDERER | CVAR_INTEGER,
+                                "GUI emit proxy push direction: 0 = along view ray (default, screen-preserving); 1 = along geometric face normal (angle-independent depth advantage)" );
+idCVar rt_ui_guiEmit_debug(     "rt_ui_guiEmit_debug",     "0",   CVAR_RENDERER | CVAR_INTEGER,
+                                "GUI emit proxy debug: 1 = print placement per panel; 2 = also emit rt_dbg_lightViz gizmo; 0 = off" );
 idCVar rt_eye_worldRaster(      "rt_eye_worldRaster",      "1", CVAR_RENDERER | CVAR_BOOL,
                                 "1 = draw eyeball/iris (DFRM_EYEBALL) materials via WORLD raster (alpha-tested, depth-tested); 0 = legacy ray-traced BLAS (iris invisible)" );
 idCVar rt_eye_depthPush(        "rt_eye_depthPush",        "0.2", CVAR_RENDERER | CVAR_FLOAT,
