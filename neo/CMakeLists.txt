@@ -1320,6 +1320,28 @@ if(D3_RTGL)
 	# spv are produced by the same standalone build (avoids layout mismatch).
 	set(D3_RTGL_RUNTIME_DIR "I:/Sandbox/dhewm3/build/rtgl-runtime" CACHE PATH
 		"RTGL1 runtime folder (bin/RTGL1.dll, shaders/, RTGL1.json)")
+	# Where the standalone RTGL build (doom3 branch) writes its fresh DLL.
+	# An empty value derives it from the app build dir: <app build>/../rtgl-standalone.
+	set(D3_RTGL_STANDALONE_BUILD_DIR "" CACHE PATH
+		"Standalone RTGL build dir that produces rt/bin/RTGL1.dll (empty = sibling of this build)")
+	if(NOT D3_RTGL_STANDALONE_BUILD_DIR)
+		get_filename_component(_rtgl_build_parent "${CMAKE_BINARY_DIR}" DIRECTORY)
+		set(D3_RTGL_STANDALONE_BUILD_DIR "${_rtgl_build_parent}/rtgl-standalone")
+	endif()
+	set(D3_RTGL_SRC_DLL "${D3_RTGL_STANDALONE_BUILD_DIR}/rt/bin/RTGL1.dll")
+	set(D3_RTGL_DST_DLL "${D3_RTGL_RUNTIME_DIR}/bin/RTGL1.dll")
+	# Always-running target: a custom target COMMAND executes on every build,
+	# so a freshly rebuilt standalone DLL is picked up without a manual copy.
+	# The -P helper compares timestamps (copy_if_different only touches the
+	# destination when content differs), so an unchanged DLL costs nothing.
+	file(MAKE_DIRECTORY "${D3_RTGL_RUNTIME_DIR}/bin")
+	add_custom_target(RtglSyncDll ALL
+		COMMAND "${CMAKE_COMMAND}"
+			"-DRTGL_SRC_DLL=${D3_RTGL_SRC_DLL}"
+			"-DRTGL_DST_DLL=${D3_RTGL_DST_DLL}"
+			-P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RtglSyncDll.cmake"
+		COMMENT "RTGL: syncing RTGL1.dll into ${D3_RTGL_RUNTIME_DIR}/bin if newer"
+		VERBATIM)
 	# Generate a header with a real C string literal (avoids MSVC /D quoting).
 	file(WRITE "${CMAKE_BINARY_DIR}/rtgl_config.h"
 		"#define D3_RTGL_RUNTIME_DIR \"${D3_RTGL_RUNTIME_DIR}\"\n")
@@ -1399,7 +1421,7 @@ if(CORE)
 		# Plain signature to match the existing target_link_libraries(${DHEWM3BINARY} ...) below.
 		find_package(Vulkan REQUIRED)
 		target_link_libraries(${DHEWM3BINARY} Vulkan::Vulkan)
-		add_dependencies(${DHEWM3BINARY} RtglHeatHazeShaders)
+		add_dependencies(${DHEWM3BINARY} RtglHeatHazeShaders RtglSyncDll)
 		source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} PREFIX neo FILES ${src_rtgl})
 		# Single source of truth: RTGL1.h now comes from the doom3 submodule
 		# (RTGL/Include), not a vendored copy under neo/libs/rtgl/.
