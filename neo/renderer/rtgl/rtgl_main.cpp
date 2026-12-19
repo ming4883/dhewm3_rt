@@ -193,7 +193,7 @@ idCVar rt_pbr_metallicScale(    "rt_pbr_metallicScale",    "1.0",  CVAR_RENDERER
 // Kept as an OFF-by-default experiment knob.
 idCVar rt_light_enable(        "rt_light_enable",        "1", CVAR_RENDERER | CVAR_BOOL,
                                "upload viewLights as RTGL1 RgLight (0 = lights off)" );
-idCVar rt_light_intensity(     "rt_light_intensity",     "4000", CVAR_RENDERER | CVAR_FLOAT,
+idCVar rt_light_intensity(     "rt_light_intensity",     "1000", CVAR_RENDERER | CVAR_FLOAT,
                                "base scale on imported sphere/spot light intensity; multiplied by (extent/refRadius)^sizeExponent" );
 idCVar rt_light_sizeExponent(  "rt_light_sizeExponent",  "1.8", CVAR_RENDERER | CVAR_FLOAT,
                                "scales intensity by (extent/refRadius)^exponent so larger Doom light volumes reach proportionally farther under RTGL1 1/d^2 falloff" );
@@ -345,7 +345,7 @@ idCVar rt_gi_sensitivity(      "rt_gi_sensitivity",      "0.5", CVAR_RENDERER | 
 // Setting this to 0 disables that flush and lets specular accumulate => stable.
 // Confirmed by the user with the ImGui "Sensitivity to change: Specular" slider.
 // 0 = stable (default); 0.5 = previous behavior (A/B via console or slider).
-idCVar rt_gi_specularSensitivity( "rt_gi_specularSensitivity", "0.1", CVAR_RENDERER | CVAR_FLOAT,
+idCVar rt_gi_specularSensitivity( "rt_gi_specularSensitivity", "0.01", CVAR_RENDERER | CVAR_FLOAT,
                                "specularSensitivityToChange (gradientMultSpecular): 0 = stable specular (no antilag history flush, default); 0.5 = legacy" );
 
 // P7 volumetric fog. RTGL1 has full volumetric support; the app previously
@@ -367,7 +367,7 @@ idCVar rt_volumetric_select(   "rt_volumetric_select",   "0",    CVAR_RENDERER |
                                "1 = tag the portal-visible viewLight with the largest on-screen area as the volumetric light" );
 idCVar rt_volume_emissive(     "rt_volume_emissive",     "1",    CVAR_RENDERER | CVAR_BOOL,
                                "1 = inject all static emissive surfaces into the volumetric fog (uses RTGL1 ILLUMINATION_VOLUME)" );
-idCVar rt_volume_emissive_mult("rt_volume_emissive_mult", "3.0",  CVAR_RENDERER | CVAR_FLOAT,
+idCVar rt_volume_emissive_mult("rt_volume_emissive_mult", "1.0",  CVAR_RENDERER | CVAR_FLOAT,
                                "intensity of the emissive-surface contribution to volumetric fog (independent of rt_volume_lightMult)" );
 // All-light volumetric fog (P1): gate + independent injection intensity.
 idCVar rt_volume_allLights(    "rt_volume_allLights",    "1",   CVAR_RENDERER | CVAR_BOOL,
