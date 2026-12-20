@@ -1316,32 +1316,33 @@ if(D3_RTGL)
 		renderer/rtgl/shaders/RsHeatHaze.frag
 	)
 	# Runtime folder holding RTGL1.dll (in bin/), compiled shaders (shaders/),
-	# RTGL1.json and blue-noise ktx2. dhewm3 builds its own RTGL1 (doom3 branch) into rtgl-runtime; DLL and
-	# spv are produced by the same standalone build (avoids layout mismatch).
-	set(D3_RTGL_RUNTIME_DIR "I:/Sandbox/dhewm3/build/rtgl-runtime" CACHE PATH
-		"RTGL1 runtime folder (bin/RTGL1.dll, shaders/, RTGL1.json)")
-	# Where the standalone RTGL build (doom3 branch) writes its fresh DLL.
-	# An empty value derives it from the app build dir: <app build>/../rtgl-standalone.
+	# RTGL1.json and blue-noise ktx2. DLL and core spv are produced by the
+	# standalone RTGL build (doom3 branch) so they never disagree on ABI/layout.
+	# Default derives the runtime dir from the app build dir, so the tree is
+	# relocatable; the old I:/Sandbox default would silently deploy to the
+	# wrong machine when the workspace is moved.
+	set(D3_RTGL_RUNTIME_DIR "" CACHE PATH
+		"RTGL1 runtime folder (bin/RTGL1.dll, shaders/, RTGL1.json); empty = <app build>/../rtgl-runtime")
+	# Where the standalone RTGL build writes its fresh DLL and shaders.
+	# Empty derives it from the app build dir: <app build>/../rtgl-standalone.
 	set(D3_RTGL_STANDALONE_BUILD_DIR "" CACHE PATH
-		"Standalone RTGL build dir that produces rt/bin/RTGL1.dll (empty = sibling of this build)")
+		"Standalone RTGL build dir that produces rt/bin/RTGL1.dll and rt/shaders/ (empty = sibling of this build)")
+	get_filename_component(_rtgl_build_parent "${CMAKE_BINARY_DIR}" DIRECTORY)
+	if(NOT D3_RTGL_RUNTIME_DIR)
+		set(D3_RTGL_RUNTIME_DIR "${_rtgl_build_parent}/rtgl-runtime")
+	endif()
 	if(NOT D3_RTGL_STANDALONE_BUILD_DIR)
-		get_filename_component(_rtgl_build_parent "${CMAKE_BINARY_DIR}" DIRECTORY)
 		set(D3_RTGL_STANDALONE_BUILD_DIR "${_rtgl_build_parent}/rtgl-standalone")
 	endif()
-	set(D3_RTGL_SRC_DLL "${D3_RTGL_STANDALONE_BUILD_DIR}/rt/bin/RTGL1.dll")
-	set(D3_RTGL_DST_DLL "${D3_RTGL_RUNTIME_DIR}/bin/RTGL1.dll")
-	# Always-running target: a custom target COMMAND executes on every build,
-	# so a freshly rebuilt standalone DLL is picked up without a manual copy.
-	# The -P helper compares timestamps (copy_if_different only touches the
-	# destination when content differs), so an unchanged DLL costs nothing.
+	# Engine VFS config dir (fs_configpath/base): where rtgl-debug.cfg and the
+	# PBR table must live for a direct (launcher-less) game launch to pick them up.
+	if(WIN32)
+		set(D3_RTGL_VFS_CFG_DIR "$ENV{USERPROFILE}/Documents/My Games/dhewm3/base")
+	else()
+		set(D3_RTGL_VFS_CFG_DIR "$ENV{HOME}/.dhewm3/base")
+	endif()
 	file(MAKE_DIRECTORY "${D3_RTGL_RUNTIME_DIR}/bin")
-	add_custom_target(RtglSyncDll ALL
-		COMMAND "${CMAKE_COMMAND}"
-			"-DRTGL_SRC_DLL=${D3_RTGL_SRC_DLL}"
-			"-DRTGL_DST_DLL=${D3_RTGL_DST_DLL}"
-			-P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RtglSyncDll.cmake"
-		COMMENT "RTGL: syncing RTGL1.dll into ${D3_RTGL_RUNTIME_DIR}/bin if newer"
-		VERBATIM)
+	file(MAKE_DIRECTORY "${D3_RTGL_RUNTIME_DIR}/shaders")
 	# Generate a header with a real C string literal (avoids MSVC /D quoting).
 	file(WRITE "${CMAKE_BINARY_DIR}/rtgl_config.h"
 		"#define D3_RTGL_RUNTIME_DIR \"${D3_RTGL_RUNTIME_DIR}\"\n")
@@ -1351,7 +1352,6 @@ if(D3_RTGL)
 	set(D3_RTGL_GLSLC "${CMAKE_CURRENT_SOURCE_DIR}/../RTGL/Source/VulkanSDK/1.3.280.0/Bin/glslc.exe")
 	set(D3_RTGL_HAZE_SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/renderer/rtgl/shaders")
 	set(D3_RTGL_HAZE_SPV_DIR "${D3_RTGL_RUNTIME_DIR}/shaders")
-	file(MAKE_DIRECTORY "${D3_RTGL_HAZE_SPV_DIR}")
 	foreach(_stage vert frag)
 		set(_haze_src "${D3_RTGL_HAZE_SHADER_SRC}/RsHeatHaze.${_stage}")
 		set(_haze_spv "${D3_RTGL_HAZE_SPV_DIR}/RsHeatHaze.${_stage}.spv")
@@ -1364,6 +1364,29 @@ if(D3_RTGL)
 		list(APPEND D3_RTGL_HAZE_SPVS "${_haze_spv}")
 	endforeach()
 	add_custom_target(RtglHeatHazeShaders ALL DEPENDS ${D3_RTGL_HAZE_SPVS})
+
+	# ---- Full runtime deploy (always-running target) ----
+	# A custom target's COMMAND runs on EVERY build, so the runtime can never
+	# silently go stale. -P helper uses SHA256 content comparisons instead of
+	# timestamps: a rebuilt-but-identical DLL costs nothing, and a runtime spv
+	# with a newer mtime but OLD bytes is still corrected. This covers the DLL,
+	# all standalone shaders, heat-haze shaders and the VFS config files.
+	# RtglSyncDll / RtglDeploy aliases are kept so existing build scripts and
+	# muscle memory that invoke those target names keep working.
+	set(D3_RTGL_DEPLOY_ARGS
+		"-DRTGL_STANDALONE_DIR=${D3_RTGL_STANDALONE_BUILD_DIR}"
+		"-DRTGL_RUNTIME_DIR=${D3_RTGL_RUNTIME_DIR}"
+		"-DRTGL_SOURCE_DIR=${CMAKE_SOURCE_DIR}/.."
+		"-DRTGL_VFS_CFG_DIR=${D3_RTGL_VFS_CFG_DIR}"
+		"-DRTGL_HAZE_NAMES=RsHeatHaze.vert.spv;RsHeatHaze.frag.spv")
+	add_custom_target(RtglDeploy ALL
+		COMMAND "${CMAKE_COMMAND}" ${D3_RTGL_DEPLOY_ARGS}
+			-P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RtglDeploy.cmake"
+		DEPENDS ${D3_RTGL_HAZE_SPVS}
+		COMMENT "RTGL: deploying runtime artifacts (DLL, shaders, cfg) into ${D3_RTGL_RUNTIME_DIR}"
+		VERBATIM)
+	add_custom_target(RtglSyncDll)
+	add_dependencies(RtglSyncDll RtglDeploy)
 endif()
 # ---------------------------------------------------------------------
 
@@ -1421,7 +1444,7 @@ if(CORE)
 		# Plain signature to match the existing target_link_libraries(${DHEWM3BINARY} ...) below.
 		find_package(Vulkan REQUIRED)
 		target_link_libraries(${DHEWM3BINARY} Vulkan::Vulkan)
-		add_dependencies(${DHEWM3BINARY} RtglHeatHazeShaders RtglSyncDll)
+		add_dependencies(${DHEWM3BINARY} RtglHeatHazeShaders RtglDeploy)
 		source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} PREFIX neo FILES ${src_rtgl})
 		# Single source of truth: RTGL1.h now comes from the doom3 submodule
 		# (RTGL/Include), not a vendored copy under neo/libs/rtgl/.
