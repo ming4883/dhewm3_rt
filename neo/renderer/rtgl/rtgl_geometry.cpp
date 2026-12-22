@@ -22,9 +22,9 @@
 //
 // ID stability: static world surfaces derive uniqueObjectID from their
 // srfTriangles_t pointer (stable for the map's life). Dynamic entities derive
-// it from renderWorld entityDef->index plus a per-frame ordinal. A fully
-// stable per-surface ID for animated MD5 models and the first-person weapon
-// symmetric-history-rejection are P5/P6 refinements (see milestone plan).
+// it from renderWorld entityDef->index plus a FNV-1a hash of
+// (srfTriangles_t*, idMaterial*), both stable for the map's life, so the ID
+// does NOT change when culling reorders the per-frame drawSurf list.
 // ===========================================================================
 
 static idList<RgPrimitiveVertex> s_verts;
@@ -36,12 +36,33 @@ static bool                      s_dumpSurfsThisFrame = false;
 // 2026-12-05 (mirror reflection culling fix): srfTriangles_t pointers already
 // uploaded this frame. The mirror subview's drawSurfs overlap the primary
 // view's, and RTGL1's InsertPrimitiveInfo dedups by uniqueObjectID
-// (Scene.cpp:769-790). Static surfaces use objectID = hash(tri), so a second
-// upload is rejected with a duplicate-ID warning; dynamic entities include a
-// per-frame ordinal in objectID, so a second upload would sneak in as an
-// OVERLAPPING duplicate BLAS instance. Deduping by the tri pointer here fixes
-// both and keeps the union of the two culled sets stable.
+// (Scene.cpp:769-790). Static surfaces use objectID = hash(tri), and dynamic
+// ones = (entityIndex+1)<<32 | hash(tri, material); both are stable, so a
+// second upload of the same surface is reliably rejected. Deduping by the tri
+// pointer here keeps the union of the two culled sets stable.
 static idList<const srfTriangles_t*> s_submittedGeom;
+
+// Stable ID: FNV-1a hash of the drawSurf's IDENTITY, not its position in the
+// culled drawSurf list. Both pointers are stable for the map's life:
+//   surf->geo      -> idBlockAlloc<srfTriangles_t, 256> (tr_trisurf.cpp:127)
+//   surf->material -> idMaterial decl in the decl manager
+// surf->space (viewEntity_t*) is deliberately NOT included: it is
+// R_ClearedFrameAlloc'd per view, so hashing it would reintroduce instability.
+// R_AddAmbientDrawsurfs shares one srfTriangles_t across many drawSurfs with
+// different materials, so (geo, material) distinguishes them.
+static uint32_t RTGL_StableSurfHash( const void *geo, const void *material ) {
+    uint64_t h = 1469598103934665603ULL;
+    const uint64_t ptrs[ 2 ] = { (uint64_t)(uintptr_t)geo,
+                                 (uint64_t)(uintptr_t)material };
+    for ( int k = 0; k < 2; k++ ) {
+        for ( int b = 0; b < 8; b++ ) {
+            h ^= (uint8_t)( ptrs[ k ] >> ( b * 8 ) );
+            h *= 1099511628211ULL;
+        }
+    }
+    h ^= h >> 32;
+    return (uint32_t)h;
+}
 
 static bool RTGL_WasGeomSubmitted( const srfTriangles_t *tri ) {
     for ( int i = 0; i < s_submittedGeom.Num(); i++ ) {
@@ -471,6 +492,20 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
     }
 
     // --- stable object id ---
+    // The low 32 bits MUST be stable from frame to frame: RTGL1's
+    // GeomInfoManager::FindPrevFrameData matches previous-frame geometry by
+    // (uniqueObjectID, primitiveIndexInMesh) and only checks vertexCount /
+    // indexCount. The old `+ ordinal` used a per-frame drawSurf walk counter,
+    // so camera rotation / culling changes shifted every ID onto a DIFFERENT
+    // primitive. When vertex/index counts coincidentally matched, prevPositions
+    // was read from the wrong primitive's vertex range -> huge bogus motion
+    // vectors (isolated bright squares in the motion-vector debug view) and
+    // forced SVGF history resets. Confirmed by the rt_dbg_dumpGeomPrev
+    // instrumentation: 176/198 IDs changed geometry across two consecutive
+    // frames, with prevBase pointing to the preceding ID's curBase.
+    // srfTriangles_t* is stable for the map's life (same source as the static
+    // branch's HashPtr(tri)); RTGL_StableSurfHash is 32-bit, so this fits the
+    // existing layout with no ABI change.
     const viewEntity_t *space = surf->space;
     bool isStatic = ( space == NULL ) || ( space->entityDef == NULL );
     int  entityIndex = isStatic ? -1 : space->entityDef->index;
@@ -478,7 +513,8 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
     if ( isStatic ) {
         objectID = 1ULL + (uint64_t)RTGL_HashPtr( tri );
     } else {
-        objectID = 0x100000000ULL + ( (uint64_t)( entityIndex + 1 ) << 32 ) + (uint64_t)ordinal;
+        objectID = 0x100000000ULL + ( (uint64_t)( entityIndex + 1 ) << 32 )
+                 + (uint64_t)RTGL_StableSurfHash( tri, surf->material );
     }
 
     // P2.5: uniqueness check across this frame
@@ -1184,12 +1220,11 @@ void RTGL_SubmitCommands( const void *cmdHead ) {
     // Why two passes: R_GenerateSubViews() is called before R_AddDrawViewCmd
     // in R_RenderView, so the mirror subview's RC_DRAW_VIEW sits EARLIER in
     // the command chain than the primary view's. A single in-order pass would
-    // therefore process mirror geometry first and shift the primary surfaces'
-    // ordinal -- and ordinal feeds objectID for dynamic entities
-    // (objectID = ... + ordinal), which would wreck temporal stability of the
-    // whole scene. Pass 1 reproduces the original primary-only behaviour
-    // EXACTLY (same ordering, same ordinals, same camPos). Pass 2 appends only
-    // the mirror subview's surfaces that were not already uploaded.
+    // therefore process mirror geometry first. Pass 1 reproduces the original
+    // primary-only behaviour EXACTLY (same ordering, same ordinals, same
+    // camPos); ordinal is now only a dump/log label, since objectID uses a
+    // stable hash of (tri, material). Pass 2 appends only the mirror subview's
+    // surfaces that were not already uploaded.
     //
     // Camera (camView above) and lights (rtgl_light.cpp) still come from the
     // first non-subview view, so the reflected viewOrg/axis never leaks into
@@ -1228,7 +1263,7 @@ void RTGL_SubmitCommands( const void *cmdHead ) {
                 // skip tris that pass 0 actually uploaded, so the mirror union
                 // contains each geometry instance exactly once. Pass 0 must
                 // reproduce the pre-mirror-fix walker exactly -- submit EVERY
-                // drawSurf and let RTGL1 dedup by uniqueObjectID (ordinal-based).
+                // drawSurf and let RTGL1 dedup by uniqueObjectID (stable hash).
                 // R_AddAmbientDrawsurfs shares one srfTriangles_t across many
                 // drawSurfs (different materials/transforms), so deduping the
                 // primary pass by tri pointer silently drops valid geometry.
