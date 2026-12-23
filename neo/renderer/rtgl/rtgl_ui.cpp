@@ -1,5 +1,6 @@
 #include "sys/platform.h"
 #include "framework/Common.h"
+#include "framework/Session.h"
 #include "idlib/Str.h"
 
 #ifdef D3_RTGL
@@ -91,6 +92,45 @@ struct rtglGuiEmitPanel_t {
 };
 static idList<rtglGuiEmitPanel_t> s_guiEmitPanels;
 
+// ---------------------------------------------------------------------------
+// View-independent proxy source (2026-12-23).
+//
+// s_guiEmitPanels is rebuilt every frame from the current view's drawSurfs,
+// which are frustum/PVS culled. A GUI panel therefore emits light only while
+// the camera sees it: rotating away removes the proxy from the BLAS and the
+// indirect illumination of nearby geometry drops (verified with
+// rt_ui_guiEmit_enable 0/1 and the [RTGL GUI-EMIT] debug lines).
+//
+// Fix: keep a persistent union of every panel ever seen, keyed by the SAME
+// stable uid (RTGL_GuiEmitKey of the panel's world-space modelMatrix). Frame
+// data is only a REFRESH of colour/geometry; the cached copy owns view-
+// independent vertex data so it stays valid after the frame allocator dies.
+// Membership is view-independent, exactly like rt_light_stableSet, so a proxy
+// is uploaded every frame regardless of frustum. A map change clears the union.
+// The view-ray depthPush is intentionally NOT baked: it depends on camera
+// position and would make proxy geometry (and thus lighting) view-dependent.
+// ---------------------------------------------------------------------------
+struct rtglCachedGuiPanel_t {
+    uint64_t                uid;
+    float                   mm[16];
+    float                   cr, cg, cb, w;    // accumulated stage colour
+    idList<RgPrimitiveVertex> verts;         // world-space, NO push applied
+    idList<uint32_t>        idx;
+    idVec3                  faceNormal;      // geometric normal, camera-independent
+    int                     lastSeenFrame;   // debug / staleness bookkeeping
+};
+static idList<rtglCachedGuiPanel_t> s_cachedGuiPanels;
+static idStr                       s_guiEmitMapName;
+
+static void RTGL_GuiEmitMapCheck( void ) {
+    const char *cur = ( session != NULL ) ? session->GetCurrentMapName() : "";
+    if ( cur == NULL ) { cur = ""; }
+    if ( s_guiEmitMapName.Cmp( cur ) != 0 ) {
+        s_cachedGuiPanels.Clear();
+        s_guiEmitMapName = cur;
+    }
+}
+
 static uint64_t RTGL_GuiEmitKey( const float mm[16] ) {
     // All content quads of one physical panel share the same modelMatrix
     // translation (EmitToCurrentView passes the same matrix to every surf).
@@ -110,194 +150,240 @@ static void RTGL_GuiEmitAccumulate( const drawSurf_t *surf, int surfIndex,
                                     const idVec3 &cam );
 
 // Debug: placement log + optional rt_dbg_lightViz gizmo for each proxy panel.
-static void RTGL_GuiEmitDebug( const rtglGuiEmitPanel_t &p,
-                               RgColor4DPacked32 color,
-                               const idVec3 &center, int dbg );
+static void RTGL_GuiEmitDebug( uint64_t uid, RgColor4DPacked32 color,
+                               const idVec3 &center, float w, int nv, int dbg );
+
+// Build world-space proxy geometry from a frame panel. applyPush=false is used
+// by the view-independent cache: the view-ray push depends on camera position
+// and must NOT be baked into cached geometry (that would reintroduce the exact
+// view dependence we are removing).
+static void RTGL_GuiEmitBuildVerts( const rtglGuiEmitPanel_t &p,
+                                    idList<RgPrimitiveVertex> &verts,
+                                    idList<uint32_t> &idx,
+                                    const idVec3 &faceNormal,
+                                    bool applyPush ) {
+    const srfTriangles_t *tri = p.tri;
+    const float push     = rt_ui_guiEmit_depthPush.GetFloat();
+    const int   pushMode = rt_ui_guiEmit_pushMode.GetInteger();
+    verts.Clear(); idx.Clear();
+    verts.SetNum( tri->numVerts );
+    for ( int k = 0; k < tri->numVerts; k++ ) {
+        const idDrawVert &src = tri->verts[k];
+        float x = src.xyz.x, y = src.xyz.y, z = src.xyz.z;
+        // GUI local -> world (column-major, same as WORLD-raster path).
+        float wx = p.mm[0]*x + p.mm[4]*y + p.mm[8] *z + p.mm[12];
+        float wy = p.mm[1]*x + p.mm[5]*y + p.mm[9] *z + p.mm[13];
+        float wz = p.mm[2]*x + p.mm[6]*y + p.mm[10]*z + p.mm[14];
+        if ( applyPush && push > 0.0f ) {
+            if ( pushMode == 1 ) {
+                wx += faceNormal.x * push;
+                wy += faceNormal.y * push;
+                wz += faceNormal.z * push;
+            } else {
+                idVec3 d( p.cam.x - wx, p.cam.y - wy, p.cam.z - wz );
+                const float len = d.Length();
+                if ( len > 1e-4f ) {
+                    const float s = push / len;
+                    wx += d.x * s; wy += d.y * s; wz += d.z * s;
+                }
+            }
+        }
+        RgPrimitiveVertex &dst = verts[k];
+        dst.position[0] = wx;
+        dst.position[1] = wy;
+        dst.position[2] = wz;
+        dst.normalPacked = 0;
+        dst.texCoord[0] = src.st.x;
+        dst.texCoord[1] = src.st.y;
+        dst.color = 0xFFFFFFFF;
+        dst._pad0 = 0;
+    }
+    idx.SetNum( tri->numIndexes );
+    for ( int k = 0; k < tri->numIndexes; k++ ) { idx[k] = (uint32_t)tri->indexes[k]; }
+}
+
+static idVec3 RTGL_GuiEmitFaceNormal( const rtglGuiEmitPanel_t &p ) {
+    const srfTriangles_t *tri = p.tri;
+    idVec3 n( 0.0f, 0.0f, 0.0f );
+    if ( tri->numIndexes >= 3 && tri->indexes[0] < tri->numVerts &&
+         tri->indexes[1] < tri->numVerts && tri->indexes[2] < tri->numVerts ) {
+        auto ToWorld = [ &p ]( const idDrawVert &v ) -> idVec3 {
+            return idVec3( p.mm[0]*v.xyz.x + p.mm[4]*v.xyz.y + p.mm[8] *v.xyz.z + p.mm[12],
+                           p.mm[1]*v.xyz.x + p.mm[5]*v.xyz.y + p.mm[9] *v.xyz.z + p.mm[13],
+                           p.mm[2]*v.xyz.x + p.mm[6]*v.xyz.y + p.mm[10]*v.xyz.z + p.mm[14] );
+        };
+        const idVec3 w0 = ToWorld( tri->verts[ tri->indexes[0] ] );
+        const idVec3 w1 = ToWorld( tri->verts[ tri->indexes[1] ] );
+        const idVec3 w2 = ToWorld( tri->verts[ tri->indexes[2] ] );
+        n.Cross( w1 - w0, w2 - w0 );
+        if ( n.Length() > 1e-6f ) {
+            n.Normalize();
+            // Camera-independent orientation is required for cached geometry;
+            // pick a deterministic hemisphere from the panel's own basis.
+            if ( n.z < 0.0f ) { n = -n; }
+        } else {
+            n.Set( 0.0f, 0.0f, 0.0f );
+        }
+    }
+    return n;
+}
+
+// Upload one proxy mesh. Shared by the legacy visible-only path and the
+// view-independent cached path so the flags/mask semantics stay identical.
+static void RTGL_GuiEmitUpload( uint64_t uid, RgColor4DPacked32 color,
+                                const idList<RgPrimitiveVertex> &verts,
+                                const idList<uint32_t> &idx,
+                                float w, int nv ) {
+    const float radiance = rt_ui_guiEmit_radiance.GetFloat();
+
+    RgMeshInfo mesh = {};
+    mesh.sType = RG_STRUCTURE_TYPE_MESH_INFO;
+    mesh.pNext = NULL;
+    mesh.flags = 0;
+    mesh.uniqueObjectID = uid;
+    mesh.pMeshName = NULL;
+    RTGL_IdentityTransform( &mesh.transform );  // verts already in world
+    mesh.isExportable = 0;
+    mesh.animationTime = 0.0f;
+    mesh.localLightsIntensity = 1.0f;
+
+    RgMeshPrimitiveEmissiveRadianceEXT radianceExt = {};
+    radianceExt.sType = RG_STRUCTURE_TYPE_MESH_PRIMITIVE_EMISSIVE_RADIANCE_EXT;
+    radianceExt.pNext = NULL;
+    radianceExt.radiance = radiance;
+
+    RgMeshPrimitiveInfo prim = {};
+    prim.sType = RG_STRUCTURE_TYPE_MESH_PRIMITIVE_INFO;
+    prim.pNext = &radianceExt;
+    prim.flags = RG_MESH_PRIMITIVE_NO_SHADOW |
+                 RG_MESH_PRIMITIVE_NO_PRIMARY_EMISSION |
+                 RG_MESH_PRIMITIVE_NO_PRIMARY_VISIBILITY |
+                 RG_MESH_PRIMITIVE_FORCE_EXACT_NORMALS;
+    prim.primitiveIndexInMesh = 0;
+    prim.pVertices = verts.Ptr();
+    prim.vertexCount = (uint32_t)verts.Num();
+    prim.pIndices = idx.Ptr();
+    prim.indexCount = (uint32_t)idx.Num();
+    prim.pTextureName = NULL;
+    prim.textureFrame = 0;
+    prim.color = color;
+    prim.emissive = 1.0f;
+    prim.classicLight = 1.0f;
+
+    idVec3 center( 0.0f, 0.0f, 0.0f );
+    for ( int k = 0; k < verts.Num(); k++ ) {
+        center.x += verts[k].position[0];
+        center.y += verts[k].position[1];
+        center.z += verts[k].position[2];
+    }
+    if ( verts.Num() > 0 ) {
+        const float inv = 1.0f / (float)verts.Num();
+        center.x *= inv; center.y *= inv; center.z *= inv;
+    }
+    const int emDbg = rt_ui_guiEmit_debug.GetInteger();
+    if ( emDbg > 0 ) { RTGL_GuiEmitDebug( uid, color, center, w, nv, emDbg ); }
+
+    RgResult upRes = rg.rgUploadMeshPrimitive( &mesh, &prim );
+    if ( upRes == RG_RESULT_SUCCESS || upRes == RG_RESULT_SUCCESS_FOUND_MESH ) {
+        g_rtglStats.guiEmitPanels++;
+    }
+}
+
+static RgColor4DPacked32 RTGL_GuiEmitColor( float cr, float cg, float cb, float w ) {
+    float r = cr / w, g = cg / w, b = cb / w;
+    float peak = r;
+    if ( g > peak ) { peak = g; }
+    if ( b > peak ) { peak = b; }
+    if ( peak > 0.0f ) { const float s = 1.0f / peak; r *= s; g *= s; b *= s; }
+    return RTGL_PackColorF( r, g, b, 1.0f );
+}
 
 // Flush one flat-colour BLAS proxy primitive per accumulated panel.
 static void RTGL_GuiEmitFlush( void ) {
     if ( !rg.rgUploadMeshPrimitive ) { return; }
+    if ( rt_ui_guiEmit_radiance.GetFloat() <= 0.0f ) { return; }
     static idList<RgPrimitiveVertex> verts;
     static idList<uint32_t>          idx;
-    const float radiance = rt_ui_guiEmit_radiance.GetFloat();
-    if ( radiance <= 0.0f ) { return; }
 
     for ( int i = 0; i < s_guiEmitPanels.Num(); i++ ) {
         const rtglGuiEmitPanel_t &p = s_guiEmitPanels[i];
         if ( p.w <= 0.0f || !p.tri || p.tri->numVerts <= 0 ) { continue; }
-        float r = p.cr / p.w, g = p.cg / p.w, b = p.cb / p.w;
-        // Normalize to the brightest channel so the packed colour keeps the
-        // panel's hue while radiance controls the energy (intensity cvar).
-        float peak = r;
-        if ( g > peak ) { peak = g; }
-        if ( b > peak ) { peak = b; }
-        if ( peak > 0.0f ) { const float s = 1.0f / peak; r *= s; g *= s; b *= s; }
-        RgColor4DPacked32 color = RTGL_PackColorF( r, g, b, 1.0f );
+        const RgColor4DPacked32 color = RTGL_GuiEmitColor( p.cr, p.cg, p.cb, p.w );
+        const idVec3 faceNormal = ( rt_ui_guiEmit_depthPush.GetFloat() > 0.0f &&
+                                    rt_ui_guiEmit_pushMode.GetInteger() == 1 )
+                                  ? RTGL_GuiEmitFaceNormal( p ) : idVec3( 0, 0, 0 );
+        RTGL_GuiEmitBuildVerts( p, verts, idx, faceNormal, true );
+        RTGL_GuiEmitUpload( p.uid, color, verts, idx, p.w, p.tri->numVerts );
+    }
+}
 
-        const srfTriangles_t *tri = p.tri;
-        const float push     = rt_ui_guiEmit_depthPush.GetFloat();
-        const int   pushMode = rt_ui_guiEmit_pushMode.GetInteger();
-
-        // Mode 1: derive the geometric face normal from the SAME world-space
-        // positions about to be uploaded, so it is correct regardless of the
-        // (0,0,1) GUI-local vertex normals / Doom3's clockwise winding. Orient
-        // it into the camera-facing hemisphere so the offset lands on the
-        // visible side of the panel. A degenerate normal stays zero -> no push.
-        idVec3 faceNormal( 0.0f, 0.0f, 0.0f );
-        if ( push > 0.0f && pushMode == 1 && tri->numIndexes >= 3 &&
-             tri->indexes[0] < tri->numVerts && tri->indexes[1] < tri->numVerts &&
-             tri->indexes[2] < tri->numVerts ) {
-            auto ToWorld = [ &p ]( const idDrawVert &v ) -> idVec3 {
-                return idVec3( p.mm[0]*v.xyz.x + p.mm[4]*v.xyz.y + p.mm[8] *v.xyz.z + p.mm[12],
-                               p.mm[1]*v.xyz.x + p.mm[5]*v.xyz.y + p.mm[9] *v.xyz.z + p.mm[13],
-                               p.mm[2]*v.xyz.x + p.mm[6]*v.xyz.y + p.mm[10]*v.xyz.z + p.mm[14] );
-            };
-            const idVec3 w0 = ToWorld( tri->verts[ tri->indexes[0] ] );
-            const idVec3 w1 = ToWorld( tri->verts[ tri->indexes[1] ] );
-            const idVec3 w2 = ToWorld( tri->verts[ tri->indexes[2] ] );
-            faceNormal.Cross( w1 - w0, w2 - w0 );
-            if ( faceNormal.Length() > 1e-6f ) {
-                faceNormal.Normalize();
-                if ( faceNormal * ( p.cam - w0 ) < 0.0f ) {
-                    faceNormal = -faceNormal;
-                }
-            } else {
-                faceNormal.Set( 0.0f, 0.0f, 0.0f );
-            }
+// ---------------------------------------------------------------------------
+// View-independent path: refresh the persistent union from this frame's
+// visible panels (capture only), then upload EVERY cached panel every frame.
+// ---------------------------------------------------------------------------
+static void RTGL_GuiEmitCacheRefresh( void ) {
+    static idList<RgPrimitiveVertex> verts;
+    static idList<uint32_t>          idx;
+    for ( int i = 0; i < s_guiEmitPanels.Num(); i++ ) {
+        const rtglGuiEmitPanel_t &p = s_guiEmitPanels[i];
+        if ( p.w <= 0.0f || !p.tri || p.tri->numVerts <= 0 ) { continue; }
+        rtglCachedGuiPanel_t *c = NULL;
+        for ( int j = 0; j < s_cachedGuiPanels.Num(); j++ ) {
+            if ( s_cachedGuiPanels[j].uid == p.uid ) { c = &s_cachedGuiPanels[j]; break; }
         }
-
-        verts.Clear();
-        idx.Clear();
-        verts.SetNum( tri->numVerts );
-        for ( int k = 0; k < tri->numVerts; k++ ) {
-            const idDrawVert &src = tri->verts[k];
-            float x = src.xyz.x, y = src.xyz.y, z = src.xyz.z;
-            // GUI local -> world (column-major, same as WORLD-raster path).
-            float wx = p.mm[0]*x + p.mm[4]*y + p.mm[8] *z + p.mm[12];
-            float wy = p.mm[1]*x + p.mm[5]*y + p.mm[9] *z + p.mm[13];
-            float wz = p.mm[2]*x + p.mm[6]*y + p.mm[10]*z + p.mm[14];
-            // Coplanar-occlusion push: the panel's opaque BLAS face sits at the
-            // exact same depth as this quad. Move the proxy a fixed distance to
-            // the camera side so reflection/indirect rays hit it first. The
-            // primary-ray emission is suppressed, so nothing shows on-screen.
-            if ( push > 0.0f ) {
-                if ( pushMode == 1 ) {
-                    // Geometric face normal: depth advantage d/|cos(theta)| is
-                    // >= d for any camera-side ray, but screen proj shifts a bit.
-                    wx += faceNormal.x * push;
-                    wy += faceNormal.y * push;
-                    wz += faceNormal.z * push;
-                } else {
-                    // View ray: screen projection is exactly unchanged.
-                    idVec3 d( p.cam.x - wx, p.cam.y - wy, p.cam.z - wz );
-                    const float len = d.Length();
-                    if ( len > 1e-4f ) {
-                        const float s = push / len;
-                        wx += d.x * s; wy += d.y * s; wz += d.z * s;
-                    }
-                }
-            }
-            RgPrimitiveVertex &dst = verts[k];
-            dst.position[0] = wx;
-            dst.position[1] = wy;
-            dst.position[2] = wz;
-            dst.normalPacked = 0;
-            dst.texCoord[0] = src.st.x;
-            dst.texCoord[1] = src.st.y;
-            dst.color = 0xFFFFFFFF;
-            dst._pad0 = 0;
+        if ( !c ) {
+            rtglCachedGuiPanel_t fresh;
+            memset( &fresh, 0, sizeof( fresh ) );
+            fresh.uid = p.uid;
+            s_cachedGuiPanels.Append( fresh );
+            c = &s_cachedGuiPanels[ s_cachedGuiPanels.Num() - 1 ];
         }
-        idx.SetNum( tri->numIndexes );
-        for ( int k = 0; k < tri->numIndexes; k++ ) { idx[k] = (uint32_t)tri->indexes[k]; }
+        memcpy( c->mm, p.mm, sizeof( c->mm ) );
+        c->cr = p.cr; c->cg = p.cg; c->cb = p.cb; c->w = p.w;
+        c->lastSeenFrame = g_rtglFrameIndex;
+        c->faceNormal = RTGL_GuiEmitFaceNormal( p );
+        // Bake UNPUSHED world verts; the push is camera-dependent and would
+        // make cached geometry (and hence lighting) view-dependent again.
+        RTGL_GuiEmitBuildVerts( p, verts, idx, c->faceNormal, false );
+        c->verts = verts;
+        c->idx = idx;
+    }
+}
 
-        RgMeshInfo mesh = {};
-        mesh.sType = RG_STRUCTURE_TYPE_MESH_INFO;
-        mesh.pNext = NULL;
-        mesh.flags = 0;
-        mesh.uniqueObjectID = p.uid;
-        mesh.pMeshName = NULL;
-        RTGL_IdentityTransform( &mesh.transform );  // verts already in world
-        mesh.isExportable = 0;
-        mesh.animationTime = 0.0f;
-        mesh.localLightsIntensity = 1.0f;
-
-        RgMeshPrimitiveEmissiveRadianceEXT radianceExt = {};
-        radianceExt.sType = RG_STRUCTURE_TYPE_MESH_PRIMITIVE_EMISSIVE_RADIANCE_EXT;
-        radianceExt.pNext = NULL;
-        radianceExt.radiance = radiance;
-
-        RgMeshPrimitiveInfo prim = {};
-        prim.sType = RG_STRUCTURE_TYPE_MESH_PRIMITIVE_INFO;
-        prim.pNext = &radianceExt;
-        // OPAQUE (not TRANSLUCENT) so it goes into the BLAS, NOT the WORLD
-        // rasterizer (VulkanDevice::IsRasterized). NO_SHADOW -> PV_WORLD_1,
-        // NO_PRIMARY_EMISSION -> suppress the primary screen-emission write.
-        // FORCE_EXACT_NORMALS makes the flat quad shade correctly.
-        // NO_PRIMARY_VISIBILITY: proxy goes into a dedicated TLAS mask so it
-        // is invisible to primary (camera) rays and can never write depth in
-        // front of the crisp WORLD-raster GUI overlay. It is still hit by
-        // reflection/refraction and indirect rays (RaygenCommon.h OR's the bit
-        // into those cull masks), which is where its emission is needed.
-        prim.flags = RG_MESH_PRIMITIVE_NO_SHADOW |
-                     RG_MESH_PRIMITIVE_NO_PRIMARY_EMISSION |
-                     RG_MESH_PRIMITIVE_NO_PRIMARY_VISIBILITY |
-                     RG_MESH_PRIMITIVE_FORCE_EXACT_NORMALS;
-        prim.primitiveIndexInMesh = 0;
-        prim.pVertices = verts.Ptr();
-        prim.vertexCount = (uint32_t)verts.Num();
-        prim.pIndices = idx.Ptr();
-        prim.indexCount = (uint32_t)idx.Num();
-        prim.pTextureName = NULL;   // 1x1 white -> h.albedo = colorFactor_base
-        prim.textureFrame = 0;
-        prim.color = color;
-        prim.emissive = 1.0f;      // emitter flag / emissiveMult = 1
-        prim.classicLight = 1.0f;
-
-        // World-space centroid of the (pushed) proxy verts, for the debug gizmo.
-        idVec3 center( 0.0f, 0.0f, 0.0f );
-        for ( int k = 0; k < verts.Num(); k++ ) {
-            center.x += verts[k].position[0];
-            center.y += verts[k].position[1];
-            center.z += verts[k].position[2];
-        }
-        if ( verts.Num() > 0 ) {
-            const float inv = 1.0f / (float)verts.Num();
-            center.x *= inv; center.y *= inv; center.z *= inv;
-        }
-        const int emDbg = rt_ui_guiEmit_debug.GetInteger();
-        if ( emDbg > 0 ) { RTGL_GuiEmitDebug( p, color, center, emDbg ); }
-
-        RgResult upRes = rg.rgUploadMeshPrimitive( &mesh, &prim );
-        if ( upRes == RG_RESULT_SUCCESS || upRes == RG_RESULT_SUCCESS_FOUND_MESH ) {
-            g_rtglStats.guiEmitPanels++;
-        }
+static void RTGL_GuiEmitCachedFlush( void ) {
+    if ( !rg.rgUploadMeshPrimitive ) { return; }
+    if ( rt_ui_guiEmit_radiance.GetFloat() <= 0.0f ) { return; }
+    for ( int i = 0; i < s_cachedGuiPanels.Num(); i++ ) {
+        const rtglCachedGuiPanel_t &c = s_cachedGuiPanels[i];
+        if ( c.w <= 0.0f || c.verts.Num() <= 0 || c.idx.Num() <= 0 ) { continue; }
+        const RgColor4DPacked32 color = RTGL_GuiEmitColor( c.cr, c.cg, c.cb, c.w );
+        RTGL_GuiEmitUpload( c.uid, color, c.verts, c.idx, c.w, c.verts.Num() );
     }
 }
 
 // Debug helper for the GUI emit proxy: throttled placement line + optional
 // rt_dbg_lightViz gizmo showing WHERE the proxy quad sits in the world.
-static void RTGL_GuiEmitDebug( const rtglGuiEmitPanel_t &p,
-                               RgColor4DPacked32 color,
-                               const idVec3 &center, int dbg ) {
+static void RTGL_GuiEmitDebug( uint64_t uid, RgColor4DPacked32 color,
+                               const idVec3 &center, float w, int nv, int dbg ) {
     static int s_emitPrintCount = 0;
     const int rep = rt_dbg_printRepeat.GetInteger();
     const bool print = ( rep <= 0 ) || ( ( s_emitPrintCount++ % rep ) == 0 );
     if ( print ) {
         common->Printf( "[RTGL GUI-EMIT] f=%d uid=0x%llX pos=(%8.1f %8.1f %8.1f) "
                         "col=#%08X rgb=(%.2f %.2f %.2f) w=%.1f push=%.2f mode=%d nv=%d\n",
-                        g_rtglFrameIndex, (unsigned long long)p.uid,
+                        g_rtglFrameIndex, (unsigned long long)uid,
                         center.x, center.y, center.z, (unsigned int)color,
                         float( color & 255u ) / 255.0f,
                         float( ( color >> 8 ) & 255u ) / 255.0f,
                         float( ( color >> 16 ) & 255u ) / 255.0f,
-                        p.w, rt_ui_guiEmit_depthPush.GetFloat(),
+                        w, rt_ui_guiEmit_depthPush.GetFloat(),
                         rt_ui_guiEmit_pushMode.GetInteger(),
-                        p.tri ? p.tri->numVerts : 0 );
+                        nv );
     }
     if ( dbg >= 2 ) {
         const int vizMode = rt_dbg_lightViz.GetInteger();
         if ( vizMode > 0 ) {
-            RTGL_EmitLightViz( center, 8.0f, color, vizMode, p.uid );
+            RTGL_EmitLightViz( center, 8.0f, color, vizMode, uid );
         }
     }
 }
@@ -772,6 +858,8 @@ void RTGL_SubmitWorldGuis( const void *cmdHead ) {
 
     s_guiEmitPanels.Clear();
     const bool guiEmit = rt_ui_guiEmit_enable.GetBool();
+    const bool viewIndependent = rt_ui_guiEmit_viewIndependent.GetBool();
+    if ( guiEmit && viewIndependent ) { RTGL_GuiEmitMapCheck(); }
 
     const int   mode  = rt_ui_worldGuisMode.GetInteger();  // 0=swapchain, 1=world
     const bool  flipY = rt_ui_worldGuisFlipY.GetBool();
@@ -825,7 +913,17 @@ void RTGL_SubmitWorldGuis( const void *cmdHead ) {
             }
         }
     }
-    if ( guiEmit ) { RTGL_GuiEmitFlush(); }
+    if ( guiEmit ) {
+        if ( viewIndependent ) {
+            // Phase 1: refresh the union from this frame's visible panels
+            // (capture only). Phase 2: upload the whole union every frame, so
+            // proxy membership no longer follows the frustum.
+            RTGL_GuiEmitCacheRefresh();
+            RTGL_GuiEmitCachedFlush();
+        } else {
+            RTGL_GuiEmitFlush();   // legacy: visible panels only (A/B baseline)
+        }
+    }
 }
 
 #endif // D3_RTGL

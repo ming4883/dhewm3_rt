@@ -65,6 +65,7 @@ extern idCVar rt_ui_guiEmit_radiance; // intrinsic radiance of the GUI emit prox
 extern idCVar rt_ui_guiEmit_depthPush; // world units to move the BLAS emit proxy toward the camera (avoids coplanar occlusion by the panel's opaque BLAS face)
 extern idCVar rt_ui_guiEmit_pushMode; // 0 = push along the view ray (screen proj unchanged); 1 = along the geometric face normal (angle-independent depth advantage)
 extern idCVar rt_ui_guiEmit_debug;   // 1 = print per-panel proxy placement; 2 = also emit rt_dbg_lightViz gizmo; 0 = off
+extern idCVar rt_ui_guiEmit_viewIndependent; // 1 = view-independent per-map proxy union; 0 = legacy visible-only (A/B)
 extern idCVar rt_eye_worldRaster;    // 1 = route eyeball/iris materials through WORLD raster (alpha-tested, depth-tested) instead of ray-traced BLAS
 extern idCVar rt_eye_depthPush;      // Doom-unit camera-ward push for coplanar iris quads (rt_eye_worldRaster only)
 extern idCVar rt_pbr_enable;         // 1 = assign per-material PBR roughness/metallic from pbr_materials.cfg + heuristics

@@ -140,7 +140,7 @@ idCVar rt_ui_worldGuisDepthBias("rt_ui_worldGuisDepthBias","0.002", CVAR_RENDERE
 // emission so the on-screen panel isn't brightened by the proxy's own colour.
 idCVar rt_ui_guiEmit_enable(   "rt_ui_guiEmit_enable",   "0",   CVAR_RENDERER | CVAR_BOOL,
                                 "1 = upload a flat-colour BLAS emit proxy per in-world GUI panel (reflections/GI/fog); 0 = off (A/B)" );
-idCVar rt_ui_guiEmit_radiance( "rt_ui_guiEmit_radiance", "2.0", CVAR_RENDERER | CVAR_FLOAT,
+idCVar rt_ui_guiEmit_radiance( "rt_ui_guiEmit_radiance", "0.5", CVAR_RENDERER | CVAR_FLOAT,
                                 "intrinsic radiance of the GUI emit proxy; shared by reflections, indirect bounces and fog surfels" );
 // 2026-12-18 (mc_underground start-area fix): the panel's visible face is ALSO
 // uploaded to the BLAS as opaque WORLD_0 geometry, coplanar with the GUI content
@@ -162,6 +162,11 @@ idCVar rt_ui_guiEmit_pushMode(  "rt_ui_guiEmit_pushMode",  "0",   CVAR_RENDERER 
                                 "GUI emit proxy push direction: 0 = along view ray (default, screen-preserving); 1 = along geometric face normal (angle-independent depth advantage)" );
 idCVar rt_ui_guiEmit_debug(     "rt_ui_guiEmit_debug",     "0",   CVAR_RENDERER | CVAR_INTEGER,
                                 "GUI emit proxy debug: 1 = print placement per panel; 2 = also emit rt_dbg_lightViz gizmo; 0 = off" );
+// 2026-12-23: frustum-dependent GUI lighting fix. 0 = legacy (proxy set follows
+// the view's drawSurfs, so a panel stops emitting when it leaves the frustum);
+// 1 = persistent per-map union cached by stable panel uid, uploaded every frame.
+idCVar rt_ui_guiEmit_viewIndependent( "rt_ui_guiEmit_viewIndependent", "1", CVAR_RENDERER | CVAR_BOOL,
+                                "1 = upload GUI emit proxies from a view-independent per-map union (no frustum pop); 0 = legacy visible-panels-only (A/B)" );
 idCVar rt_eye_worldRaster(      "rt_eye_worldRaster",      "1", CVAR_RENDERER | CVAR_BOOL,
                                 "1 = draw eyeball/iris (DFRM_EYEBALL) materials via WORLD raster (alpha-tested, depth-tested); 0 = legacy ray-traced BLAS (iris invisible)" );
 idCVar rt_eye_depthPush(        "rt_eye_depthPush",        "0.2", CVAR_RENDERER | CVAR_FLOAT,
