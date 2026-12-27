@@ -88,8 +88,12 @@ idCVar rt_emissive_enable(      "rt_emissive_enable",      "1", CVAR_RENDERER | 
 // screen emission, indirect/specular bounces, WORLD-raster emission and fog
 // surfels -- replacing the old per-bounce-only emissionMapBoost (which made
 // bounce radiance 30x the on-screen value and seeded ReSTIR fireflies).
-idCVar rt_emissive_mult(        "rt_emissive_mult",        "2.0", CVAR_RENDERER | CVAR_FLOAT,
+idCVar rt_emissive_mult(        "rt_emissive_mult",        "1.0", CVAR_RENDERER | CVAR_FLOAT,
                                 "intrinsic emissive radiance (Le) scale for emissive surfaces; single value for screen + GI (unbounded, 0 = no emission)" );
+idCVar rt_emissive_texture(     "rt_emissive_texture",     "1",   CVAR_RENDERER | CVAR_BOOL,
+                                "1 = bind additive-lit glow masks to RTGL1's TEXTURE_EMISSIVE_INDEX (_e); 0 = disable texture-based emissive masks only (normal meshes, guiEmit and screen glow untouched)" );
+idCVar rt_emissive_indirect(    "rt_emissive_indirect",    "0",   CVAR_RENDERER | CVAR_BOOL,
+                                "1 = normal world mesh emissive reaches indirect diffuse bounces (default 0); 0 = set RG_MESH_PRIMITIVE_NO_INDIRECT_EMISSION on normal emissive meshes (screen/reflection/guiEmit untouched)" );
 // Invisible-ink ("spectrum") surfaces. Doom 3's ARB2 backend creates a
 // surface x light interaction ONLY when shader->Spectrum() ==
 // lightShader->Spectrum() (Interaction.cpp:894), so a spectrum pentagram /
@@ -148,7 +152,7 @@ idCVar rt_ui_guiEmit_radiance( "rt_ui_guiEmit_radiance", "0.5", CVAR_RENDERER | 
 // reflection/indirect ray (mask includes WORLD_0|WORLD_1) usually hits the opaque
 // face first and the proxy's emission is lost. Push the proxy toward the camera
 // by an absolute world distance (like rt_eye_depthPush) so it wins. 0 = A/B off.
-idCVar rt_ui_guiEmit_depthPush( "rt_ui_guiEmit_depthPush", "0.5", CVAR_RENDERER | CVAR_FLOAT,
+idCVar rt_ui_guiEmit_depthPush( "rt_ui_guiEmit_depthPush", "0.1", CVAR_RENDERER | CVAR_FLOAT,
                                 "Doom units to push the BLAS GUI emit proxy toward the camera so it isn't occluded by the coplanar opaque panel face; 0 = off (A/B)" );
 // 2026-12-18: A/B for the push DIRECTION. Mode 0 moves each vertex along the
 // (cam - vertex) view ray: screen projection is exactly unchanged, but the
@@ -158,8 +162,8 @@ idCVar rt_ui_guiEmit_depthPush( "rt_ui_guiEmit_depthPush", "0.5", CVAR_RENDERER 
 // camera): the depth advantage d/|cos(theta)| is >= d for every camera-side
 // ray, but the screen projection shifts slightly with view angle. Both modes
 // are baked once at upload; tracing never recomputes the offset.
-idCVar rt_ui_guiEmit_pushMode(  "rt_ui_guiEmit_pushMode",  "0",   CVAR_RENDERER | CVAR_INTEGER,
-                                "GUI emit proxy push direction: 0 = along view ray (default, screen-preserving); 1 = along geometric face normal (angle-independent depth advantage)" );
+idCVar rt_ui_guiEmit_pushMode(  "rt_ui_guiEmit_pushMode",  "1",   CVAR_RENDERER | CVAR_INTEGER,
+                                "GUI emit proxy push direction: 1 = along geometric face normal (default, angle-independent depth advantage); 0 = along view ray (screen-preserving)" );
 idCVar rt_ui_guiEmit_debug(     "rt_ui_guiEmit_debug",     "0",   CVAR_RENDERER | CVAR_INTEGER,
                                 "GUI emit proxy debug: 1 = print placement per panel; 2 = also emit rt_dbg_lightViz gizmo; 0 = off" );
 // 2026-12-23: frustum-dependent GUI lighting fix. 0 = legacy (proxy set follows
@@ -167,6 +171,22 @@ idCVar rt_ui_guiEmit_debug(     "rt_ui_guiEmit_debug",     "0",   CVAR_RENDERER 
 // 1 = persistent per-map union cached by stable panel uid, uploaded every frame.
 idCVar rt_ui_guiEmit_viewIndependent( "rt_ui_guiEmit_viewIndependent", "1", CVAR_RENDERER | CVAR_BOOL,
                                 "1 = upload GUI emit proxies from a view-independent per-map union (no frustum pop); 0 = legacy visible-panels-only (A/B)" );
+// Analytic GUI NEE: replace BLAS 1-spp indirect emissive hits with stable lights
+// in the deterministic light-grid/NEE path. Phase 0 fixes cached face-normal push;
+// Phase 2 adds NO_INDIRECT_EMISSION so reflections keep BLAS emission.
+idCVar rt_ui_guiEmit_nee(           "rt_ui_guiEmit_nee",           "0",   CVAR_RENDERER | CVAR_BOOL,
+                                "1 = upload analytic light-grid/NEE lights for cached GUI emit panels (replaces 1-spp indirect BLAS emission)" );
+idCVar rt_ui_guiEmit_neeScale(      "rt_ui_guiEmit_neeScale",      "1.0", CVAR_RENDERER | CVAR_FLOAT,
+                                "radiance/intensity scale for analytic GUI NEE lights" );
+idCVar rt_ui_guiEmit_neeFreezeColor("rt_ui_guiEmit_neeFreezeColor","1",   CVAR_RENDERER | CVAR_BOOL,
+                                "1 = freeze analytic GUI light colour at first observation; 0 = follow animated GUI stage colour" );
+idCVar rt_ui_guiEmit_neeMaxLights(  "rt_ui_guiEmit_neeMaxLights",  "64",  CVAR_RENDERER | CVAR_INTEGER,
+                                "max analytic GUI lights uploaded per frame (0 = unlimited)" );
+idCVar rt_ui_guiEmit_neeDepth(      "rt_ui_guiEmit_neeDepth",      "16.0",CVAR_RENDERER | CVAR_FLOAT,
+                                "OBB depth in front of the panel for analytic GUI NEE lights" );
+idCVar rt_ui_guiEmit_neeDisableBlas("rt_ui_guiEmit_neeDisableBlas","1",   CVAR_RENDERER | CVAR_BOOL,
+                                "1 = when NEE is on, suppress BLAS indirect emission via RG_MESH_PRIMITIVE_NO_INDIRECT_EMISSION (reflections keep emission)" );
+
 idCVar rt_eye_worldRaster(      "rt_eye_worldRaster",      "1", CVAR_RENDERER | CVAR_BOOL,
                                 "1 = draw eyeball/iris (DFRM_EYEBALL) materials via WORLD raster (alpha-tested, depth-tested); 0 = legacy ray-traced BLAS (iris invisible)" );
 idCVar rt_eye_depthPush(        "rt_eye_depthPush",        "0.2", CVAR_RENDERER | CVAR_FLOAT,
@@ -227,6 +247,30 @@ idCVar rt_nrdHitDistScale(     "rt_nrdHitDistScale",      "1.0", CVAR_RENDERER |
                                "multiplicative scale on NRD REBLUR hit-distance params A/B/C (Doom-unit tuning, 1 = unchanged)" );
 idCVar rt_nrdValidation(       "rt_nrdValidation",        "0", CVAR_RENDERER | CVAR_BOOL,
                                "1 = enable NRD's OUT_VALIDATION overlay (devmode debug view)" );
+// NRD history / disocclusion knobs (all 0 = keep NRD v4.18 library defaults).
+// Exposed to address slow 1-spp indirect convergence on moving/dark high-contrast
+// silhouettes where both A-SVGF and NRD lose history. Ported from dude's
+// RtaoDenoiseCommonSettings / RtaoDenoiseReblurSettings, with neutral defaults.
+idCVar rt_nrdDisocclusion(     "rt_nrdDisocclusion",      "0", CVAR_RENDERER | CVAR_FLOAT,
+                               "NRD CommonSettings::disocclusionThreshold (0 = library default 0.01; 0.012-0.02 = fewer false history resets on moving objects)" );
+idCVar rt_nrdFastFrames(       "rt_nrdFastFrames",        "0", CVAR_RENDERER | CVAR_INTEGER,
+                               "NRD ReblurSettings::maxFastAccumulatedFrameNum (0 = library default 6; clamped <= main history)" );
+idCVar rt_nrdFastClamp(        "rt_nrdFastClamp",         "0", CVAR_RENDERER | CVAR_FLOAT,
+                               "NRD ReblurSettings::fastHistoryClampingSigmaScale (0 = library default 2.0; 1.5 = dirty signals, 1.2 = occlusion)" );
+idCVar rt_nrdHistoryFix(       "rt_nrdHistoryFix",        "0", CVAR_RENDERER | CVAR_INTEGER,
+                               "NRD ReblurSettings::historyFixFrameNum (0 = library default 3; clamped < fast history)" );
+idCVar rt_nrdStabilizedFrames( "rt_nrdStabilizedFrames",  "0", CVAR_RENDERER | CVAR_INTEGER,
+                               "NRD ReblurSettings::maxStabilizedFrameNum (0 = library default 63; clamped <= main history)" );
+idCVar rt_nrdPrepassBlur(      "rt_nrdPrepassBlur",       "0", CVAR_RENDERER | CVAR_FLOAT,
+                               "NRD ReblurSettings::diffusePrepassBlurRadius in px (0 = library default 30)" );
+idCVar rt_nrdMaxBlur(          "rt_nrdMaxBlur",           "0", CVAR_RENDERER | CVAR_FLOAT,
+                               "NRD ReblurSettings::maxBlurRadius in px (0 = library default 30)" );
+idCVar rt_nrdLobeAngle(        "rt_nrdLobeAngle",         "0", CVAR_RENDERER | CVAR_FLOAT,
+                               "NRD ReblurSettings::lobeAngleFraction (0 = library default 0.15)" );
+idCVar rt_nrdPlaneDist(        "rt_nrdPlaneDist",         "0", CVAR_RENDERER | CVAR_FLOAT,
+                               "NRD ReblurSettings::planeDistanceSensitivity (0 = library default 0.02)" );
+idCVar rt_nrdAntilagOff(       "rt_nrdAntilagOff",        "0", CVAR_RENDERER | CVAR_BOOL,
+                               "1 = make NRD ReblurAntilagSettings inert (A/B; NRD recommends for initial integration)" );
 idCVar rt_refr_enable(         "rt_refr_enable",         "1", CVAR_RENDERER | CVAR_BOOL,
                                "enable path-traced refraction for heat haze, air distortion, glass, and water" );
 idCVar rt_refr_index(          "rt_refr_index",          "1.06", CVAR_RENDERER | CVAR_FLOAT,
@@ -778,6 +822,16 @@ void RTGL_EndFrame( void ) {
     illum.nrdMaxAccumulatedFrameNum = (uint32_t)idMath::ClampInt( 0, 63, rt_nrdMaxHistory.GetInteger() );
     illum.nrdHitDistanceScale = idMath::ClampFloat( 0.01f, 100.0f, rt_nrdHitDistScale.GetFloat() );
     illum.nrdEnableValidation = rt_nrdValidation.GetBool() ? 1 : 0;
+    illum.nrdDisocclusionThreshold = idMath::ClampFloat( 0.0f, 0.2f, rt_nrdDisocclusion.GetFloat() );
+    illum.nrdMaxFastAccumulatedFrameNum = (uint32_t)idMath::ClampInt( 0, 63, rt_nrdFastFrames.GetInteger() );
+    illum.nrdFastHistoryClampingSigmaScale = idMath::ClampFloat( 0.0f, 10.0f, rt_nrdFastClamp.GetFloat() );
+    illum.nrdHistoryFixFrameNum = (uint32_t)idMath::ClampInt( 0, 8, rt_nrdHistoryFix.GetInteger() );
+    illum.nrdMaxStabilizedFrameNum = (uint32_t)idMath::ClampInt( 0, 63, rt_nrdStabilizedFrames.GetInteger() );
+    illum.nrdDiffusePrepassBlurRadius = idMath::ClampFloat( 0.0f, 200.0f, rt_nrdPrepassBlur.GetFloat() );
+    illum.nrdMaxBlurRadius = idMath::ClampFloat( 0.0f, 200.0f, rt_nrdMaxBlur.GetFloat() );
+    illum.nrdLobeAngleFraction = idMath::ClampFloat( 0.0f, 1.0f, rt_nrdLobeAngle.GetFloat() );
+    illum.nrdPlaneDistanceSensitivity = idMath::ClampFloat( 0.0f, 1.0f, rt_nrdPlaneDist.GetFloat() );
+    illum.nrdAntilagOff = rt_nrdAntilagOff.GetBool() ? 1 : 0;
 
     // P7 volumetric fog. Linked after RgDrawFrameInfo via the drawInfo pNext
     // chain (illum -> texParams -> volum -> tonemapping). RTGL1 consumes

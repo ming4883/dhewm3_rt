@@ -118,6 +118,9 @@ struct rtglCachedGuiPanel_t {
     idList<uint32_t>        idx;
     idVec3                  faceNormal;      // geometric normal, camera-independent
     int                     lastSeenFrame;   // debug / staleness bookkeeping
+    // Phase 1: frozen linear GUI colour for stable analytic NEE lights.
+    bool                    neeColorInit;
+    float                   neeR, neeG, neeB;
 };
 static idList<rtglCachedGuiPanel_t> s_cachedGuiPanels;
 static idStr                       s_guiEmitMapName;
@@ -259,6 +262,9 @@ static void RTGL_GuiEmitUpload( uint64_t uid, RgColor4DPacked32 color,
                  RG_MESH_PRIMITIVE_NO_PRIMARY_EMISSION |
                  RG_MESH_PRIMITIVE_NO_PRIMARY_VISIBILITY |
                  RG_MESH_PRIMITIVE_FORCE_EXACT_NORMALS;
+    if ( rt_ui_guiEmit_nee.GetBool() && rt_ui_guiEmit_neeDisableBlas.GetBool() ) {
+        prim.flags |= RG_MESH_PRIMITIVE_NO_INDIRECT_EMISSION;
+    }
     prim.primitiveIndexInMesh = 0;
     prim.pVertices = verts.Ptr();
     prim.vertexCount = (uint32_t)verts.Num();
@@ -342,11 +348,25 @@ static void RTGL_GuiEmitCacheRefresh( void ) {
         c->cr = p.cr; c->cg = p.cg; c->cb = p.cb; c->w = p.w;
         c->lastSeenFrame = g_rtglFrameIndex;
         c->faceNormal = RTGL_GuiEmitFaceNormal( p );
-        // Bake UNPUSHED world verts; the push is camera-dependent and would
-        // make cached geometry (and hence lighting) view-dependent again.
-        RTGL_GuiEmitBuildVerts( p, verts, idx, c->faceNormal, false );
+        // Phase 0: cached verts are normally UNPUSHED (view-ray push is camera
+        // dependent and would reintroduce view dependence). With pushMode=1 the
+        // push is along the panel's own geometric face normal, which is camera-
+        // independent, so bake it into the cached union exactly once.
+        const bool bakeFaceNormalPush =
+            ( rt_ui_guiEmit_pushMode.GetInteger() == 1 ) &&
+            ( rt_ui_guiEmit_depthPush.GetFloat() > 0.0f );
+        RTGL_GuiEmitBuildVerts( p, verts, idx, c->faceNormal, bakeFaceNormalPush );
         c->verts = verts;
         c->idx = idx;
+        // Phase 1: freeze analytic NEE light colour at first observation (or
+        // follow live GUI stage colour when neeFreezeColor=0).
+        if ( !c->neeColorInit || !rt_ui_guiEmit_neeFreezeColor.GetBool() ) {
+            const float invW = 1.0f / p.w;
+            c->neeR = p.cr * invW;
+            c->neeG = p.cg * invW;
+            c->neeB = p.cb * invW;
+            c->neeColorInit = true;
+        }
     }
 }
 
@@ -849,6 +869,117 @@ static RgResult RTGL_SubmitWorldGui_World( const drawSurf_t *surf,
     return lastRes;
 }
 
+// Phase 1: upload one bounded analytic light per cached GUI panel so the
+// deterministic light-grid/NEE estimator replaces the high-variance 1-spp
+// indirect BLAS emission hit. Keeps the existing light-grid shortlist stable
+// (uid-derived light IDs, frozen colours by default) and clips light to a
+// panel-aligned OBB via RgLightBoundsAndCookieEXT.
+static void RTGL_GuiEmitNeeFlush( void ) {
+    if ( !rg.rgUploadLight ) { return; }
+    if ( !rt_ui_guiEmit_nee.GetBool() ) { return; }
+    const float radiance = rt_ui_guiEmit_radiance.GetFloat();
+    if ( radiance <= 0.0f ) { return; }
+
+    const float scale = idMath::ClampFloat( 0.0f, 100.0f, rt_ui_guiEmit_neeScale.GetFloat() );
+    const float obbDepth = idMath::ClampFloat( 1.0f, 256.0f, rt_ui_guiEmit_neeDepth.GetFloat() );
+    const int   maxLights = rt_ui_guiEmit_neeMaxLights.GetInteger();
+    int         uploaded = 0;
+
+    for ( int i = 0; i < s_cachedGuiPanels.Num(); i++ ) {
+        const rtglCachedGuiPanel_t &c = s_cachedGuiPanels[i];
+        if ( !c.neeColorInit || c.w <= 0.0f || c.verts.Num() < 3 || c.idx.Num() < 3 ) { continue; }
+        if ( maxLights > 0 && uploaded >= maxLights ) { break; }
+
+        idVec3 center( 0.0f, 0.0f, 0.0f );
+        for ( int k = 0; k < c.verts.Num(); k++ ) {
+            center.x += c.verts[k].position[0];
+            center.y += c.verts[k].position[1];
+            center.z += c.verts[k].position[2];
+        }
+        center *= ( 1.0f / (float)c.verts.Num() );
+
+        // Build a stable orthonormal basis on the panel: u along the first
+        // non-degenerate edge, v = faceNormal x u. Compute the projected half
+        // extents so the OBB covers the whole quad.
+        idVec3 normal = c.faceNormal;
+        if ( normal.Length() < 0.1f ) { normal.Set( 0.0f, 0.0f, 1.0f ); }
+        normal.Normalize();
+
+        idVec3 u( 0.0f, 0.0f, 0.0f );
+        for ( int k = 0; k < c.idx.Num() && u.Length() < 0.1f; k += 3 ) {
+            const float *a = c.verts[ c.idx[k] ].position;
+            const float *b = c.verts[ c.idx[k + 1] ].position;
+            u.Set( b[0] - a[0], b[1] - a[1], b[2] - a[2] );
+            u -= normal * ( u * normal );
+        }
+        if ( u.Length() < 0.1f ) { continue; }
+        u.Normalize();
+        idVec3 v = normal.Cross( u );
+        v.Normalize();
+
+        float minU = 1e30f, maxU = -1e30f, minV = 1e30f, maxV = -1e30f;
+        for ( int k = 0; k < c.verts.Num(); k++ ) {
+            const float *p = c.verts[k].position;
+            idVec3 d( p[0] - center.x, p[1] - center.y, p[2] - center.z );
+            const float du = d * u, dv = d * v;
+            minU = Min( minU, du ); maxU = Max( maxU, du );
+            minV = Min( minV, dv ); maxV = Max( maxV, dv );
+        }
+        const float width  = Max( 0.01f, maxU - minU );
+        const float height = Max( 0.01f, maxV - minV );
+        const float area   = width * height;
+        const float radius = idMath::ClampFloat( 0.5f, 128.0f, idMath::Sqrt( area / idMath::PI ) );
+        center += u * ( 0.5f * ( minU + maxU ) ) + v * ( 0.5f * ( minV + maxV ) );
+
+        float r = c.neeR, g = c.neeG, b = c.neeB;
+        const float peak = Max( r, Max( g, b ) );
+        if ( peak > 0.0f ) { const float s = 1.0f / peak; r *= s; g *= s; b *= s; }
+
+        RgLightInfo base;
+        memset( &base, 0, sizeof( base ) );
+        base.sType = RG_STRUCTURE_TYPE_LIGHT_INFO;
+        base.pNext = NULL;
+        base.uniqueID = 0xA000000000000000ULL | ( c.uid & 0x0FFFFFFFFFFFFFFFULL );
+        base.isExportable = 0;
+
+        RgLightSphericalEXT sph;
+        memset( &sph, 0, sizeof( sph ) );
+        sph.sType = RG_STRUCTURE_TYPE_LIGHT_SPHERICAL_EXT;
+        sph.pNext = NULL;
+        sph.color = RTGL_PackColorF( r, g, b, 1.0f );
+        // EncodeAsSphereLight divides intensity by (PI * radius^2). A disk of
+        // radiance L has flux L * PI * area_disk = L * PI^2 * radius^2, so pass
+        // intensity = L * PI^2 * radius^2 to reproduce radiance L at the disk.
+        sph.intensity = radiance * scale * peak * idMath::PI * idMath::PI * radius * radius;
+        sph.position = RTGL_V3( center.x + normal.x * 1.0f,
+                                center.y + normal.y * 1.0f,
+                                center.z + normal.z * 1.0f );
+        sph.radius = radius;
+
+        // OBB aligned with the panel: S/T in [0,1] across width/height,
+        // F in [0,1] over obbDepth in front of the panel. Matches
+        // Light.h:evalLightBoundsAndCookie (projQ = 1, 10% border fade).
+        RgLightBoundsAndCookieEXT bc;
+        memset( &bc, 0, sizeof( bc ) );
+        bc.sType = RG_STRUCTURE_TYPE_LIGHT_BOUNDS_AND_COOKIE_EXT;
+        bc.pNext = NULL;
+        bc.flags = 1u;
+        idVec3 origin = center - u * ( 0.5f * width ) - v * ( 0.5f * height ) - normal;
+        bc.lightProject[0][0] = u.x / width;  bc.lightProject[0][1] = u.y / width;  bc.lightProject[0][2] = u.z / width;  bc.lightProject[0][3] = -( origin * u ) / width;
+        bc.lightProject[1][0] = v.x / height; bc.lightProject[1][1] = v.y / height; bc.lightProject[1][2] = v.z / height; bc.lightProject[1][3] = -( origin * v ) / height;
+        bc.lightProject[2][0] = 0.0f; bc.lightProject[2][1] = 0.0f; bc.lightProject[2][2] = 0.0f; bc.lightProject[2][3] = 1.0f;
+        bc.lightProject[3][0] = normal.x / obbDepth; bc.lightProject[3][1] = normal.y / obbDepth; bc.lightProject[3][2] = normal.z / obbDepth; bc.lightProject[3][3] = -( origin * normal ) / obbDepth;
+        sph.pNext = &bc;
+        base.pNext = &sph;
+
+        if ( rg.rgUploadLight( &base ) == RG_RESULT_SUCCESS ) {
+            uploaded++;
+            g_rtglStats.lightsUploaded++;
+            g_rtglStats.sphereLights++;
+        }
+    }
+}
+
 void RTGL_SubmitWorldGuis( const void *cmdHead ) {
     if ( !rt_ui_enable.GetBool() || !rt_ui_worldGuis.GetBool() ) { return; }
     if ( !RTGL_FrameActive() ) { return; }
@@ -920,6 +1051,7 @@ void RTGL_SubmitWorldGuis( const void *cmdHead ) {
             // proxy membership no longer follows the frustum.
             RTGL_GuiEmitCacheRefresh();
             RTGL_GuiEmitCachedFlush();
+            RTGL_GuiEmitNeeFlush();
         } else {
             RTGL_GuiEmitFlush();   // legacy: visible panels only (A/B baseline)
         }

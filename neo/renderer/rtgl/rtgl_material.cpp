@@ -158,7 +158,7 @@ const char * RTGL_HeatHazeMaskName( const idMaterial *mat ) {
 // RTGL1's `TEXTURE_EMISSIVE_INDEX` ("_e") ensures only the small indicator LEDs
 // or light strips glow instead of the entire diffuse surface (`h.albedo`).
 static const char * RTGL_EmissiveMapName( const idMaterial *mat, const float *shaderRegisters ) {
-    if ( !rt_emissive_enable.GetBool() || !mat ) { return NULL; }
+    if ( !rt_emissive_enable.GetBool() || !rt_emissive_texture.GetBool() || !mat ) { return NULL; }
     materialCoverage_t cov = mat->Coverage();
     const bool isPureEffect =
         ( cov == MC_TRANSLUCENT ) ||

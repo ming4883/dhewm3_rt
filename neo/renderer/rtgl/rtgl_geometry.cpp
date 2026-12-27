@@ -924,6 +924,9 @@ static void RTGL_SubmitSurf( const drawSurf_t *surf, int ordinal,
     prim.sType = RG_STRUCTURE_TYPE_MESH_PRIMITIVE_INFO;
     prim.pNext = &pbrExt;
     prim.flags = primFlags;
+    if ( !rt_emissive_indirect.GetBool() && emissive > 0.0f ) {
+        prim.flags |= RG_MESH_PRIMITIVE_NO_INDIRECT_EMISSION;
+    }
     prim.primitiveIndexInMesh = 0;
     prim.pVertices = s_verts.Ptr();
     prim.vertexCount = (uint32_t)nv;

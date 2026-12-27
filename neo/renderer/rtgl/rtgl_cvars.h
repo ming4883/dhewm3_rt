@@ -42,7 +42,9 @@ extern idCVar rt_dbg_forceSkyColor;   // DIAG: force RG_SKY_TYPE_COLOR + magenta
 extern idCVar rt_decal_mode;         // multiply-blend decals: 0 legacy, 1 baked-alpha cutout, 2 skip, 3 DECAL overlay
 extern idCVar rt_decal_multiply;     // 1 = dedicated gl_dst_color,gl_zero multiply-blend WORLD pipeline for `blend filter` decals (default); 0 = baked-alpha A/B
 extern idCVar rt_emissive_enable;      // 1 = enable mesh light emission from blend-add surfaces (default 1, 2026-11-14 restored)
-extern idCVar rt_emissive_mult;        // global intrinsic emissive radiance (Le) scale, via RgMeshPrimitiveEmissiveRadianceEXT (default 2.0)
+extern idCVar rt_emissive_mult;        // global intrinsic emissive radiance (Le) scale, via RgMeshPrimitiveEmissiveRadianceEXT (default 1.0)
+extern idCVar rt_emissive_texture;     // 1 = bind additive-lit glow masks as _e texture (default 1)
+extern idCVar rt_emissive_indirect;    // 1 = normal emissive meshes reach indirect bounces (default 0); 0 = NO_INDIRECT_EMISSION
 extern idCVar rt_gi_twoLobe;          // 1 = Fresnel/metallic-weighted diffuse+GGX lobe split for indirect GI (two-lobe PBR)
 extern idCVar rt_gi_specLobeMinProb;  // minimum probability of the specular bounce lobe in two-lobe mode
 extern idCVar rt_gi_sampleRadianceClamp; // source energy clamp before ReSTIR (0 = off)
@@ -51,6 +53,16 @@ extern idCVar rt_nrdMethod;           // NRD denoiser method (reserved)
 extern idCVar rt_nrdMaxHistory;       // NRD maxAccumulatedFrameNum (0 = library default)
 extern idCVar rt_nrdHitDistScale;     // scale on NRD REBLUR hit-distance params
 extern idCVar rt_nrdValidation;       // NRD OUT_VALIDATION overlay
+extern idCVar rt_nrdDisocclusion;     // NRD CommonSettings::disocclusionThreshold (0 = default 0.01)
+extern idCVar rt_nrdFastFrames;       // NRD maxFastAccumulatedFrameNum (0 = default 6)
+extern idCVar rt_nrdFastClamp;        // NRD fastHistoryClampingSigmaScale (0 = default 2.0)
+extern idCVar rt_nrdHistoryFix;       // NRD historyFixFrameNum (0 = default 3)
+extern idCVar rt_nrdStabilizedFrames; // NRD maxStabilizedFrameNum (0 = default 63)
+extern idCVar rt_nrdPrepassBlur;      // NRD diffusePrepassBlurRadius (0 = default 30 px)
+extern idCVar rt_nrdMaxBlur;          // NRD maxBlurRadius (0 = default 30 px)
+extern idCVar rt_nrdLobeAngle;        // NRD lobeAngleFraction (0 = default 0.15)
+extern idCVar rt_nrdPlaneDist;        // NRD planeDistanceSensitivity (0 = default 0.02)
+extern idCVar rt_nrdAntilagOff;       // 1 = inert NRD ReblurAntilagSettings (A/B)
 extern idCVar rt_spectrum_mode;        // invisible-ink spectrum surface gate: 0 always show / 1 faithful (default) / 2 always hide
 extern idCVar rt_spectrum_additive;    // 1 = additive blend for spectrum surfaces (default); 0 = legacy alpha blend
 extern idCVar rt_normalmap_enable;   // 1 = bind Doom3 bump stages as in-memory normal maps (Plan B, default 1)
@@ -63,9 +75,15 @@ extern idCVar rt_ui_worldGuisDepthBias; // pull GUI slightly toward camera to wi
 extern idCVar rt_ui_guiEmit_enable;   // 1 = upload a flat-colour BLAS proxy quad per GUI (reflections/GI/bounces see the screen emission)
 extern idCVar rt_ui_guiEmit_radiance; // intrinsic radiance of the GUI emit proxy (shared by reflections/indirect/fog surfels)
 extern idCVar rt_ui_guiEmit_depthPush; // world units to move the BLAS emit proxy toward the camera (avoids coplanar occlusion by the panel's opaque BLAS face)
-extern idCVar rt_ui_guiEmit_pushMode; // 0 = push along the view ray (screen proj unchanged); 1 = along the geometric face normal (angle-independent depth advantage)
+extern idCVar rt_ui_guiEmit_pushMode; // 1 = along the geometric face normal (default, angle-independent depth advantage); 0 = along the view ray (screen proj unchanged)
 extern idCVar rt_ui_guiEmit_debug;   // 1 = print per-panel proxy placement; 2 = also emit rt_dbg_lightViz gizmo; 0 = off
 extern idCVar rt_ui_guiEmit_viewIndependent; // 1 = view-independent per-map proxy union; 0 = legacy visible-only (A/B)
+extern idCVar rt_ui_guiEmit_nee;            // 1 = analytic light-grid/NEE lights for cached GUI panels
+extern idCVar rt_ui_guiEmit_neeScale;       // scale on analytic GUI NEE light intensity
+extern idCVar rt_ui_guiEmit_neeFreezeColor; // 1 = freeze analytic GUI light colour at first observation
+extern idCVar rt_ui_guiEmit_neeMaxLights;   // max analytic GUI lights per frame
+extern idCVar rt_ui_guiEmit_neeDepth;       // OBB depth in front of the panel for NEE
+extern idCVar rt_ui_guiEmit_neeDisableBlas; // 1 = suppress BLAS indirect emission via NO_INDIRECT_EMISSION
 extern idCVar rt_eye_worldRaster;    // 1 = route eyeball/iris materials through WORLD raster (alpha-tested, depth-tested) instead of ray-traced BLAS
 extern idCVar rt_eye_depthPush;      // Doom-unit camera-ward push for coplanar iris quads (rt_eye_worldRaster only)
 extern idCVar rt_pbr_enable;         // 1 = assign per-material PBR roughness/metallic from pbr_materials.cfg + heuristics
